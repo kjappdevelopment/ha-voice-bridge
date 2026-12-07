@@ -110,7 +110,12 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                         val preRoll = listenUntilWakeWord(recorder, detector)
                         if (preRoll != null && running.get()) {
                             Log.i(TAG, "Local wake word detected; opening Assist and streaming audio")
-                            val stream = AssistAudioClient(applicationContext).open(connection.first, connection.second) { Log.i(TAG, it) }
+                            val stream = AssistAudioClient(applicationContext).open(
+                                connection.first,
+                                connection.second,
+                                onStatus = { Log.i(TAG, it) },
+                                wakeWordPhrase = WAKE_WORD_PHRASE,
+                            )
                             try {
                                 preRoll.forEach(stream::sendAudio)
                                 captureCommand(recorder, stream)
@@ -178,6 +183,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         const val ACTION_CONFIGURATION_CHANGED = "org.homeassistant.voicebridge.CONFIGURATION_CHANGED"
         private const val TAG = "VoiceBridge"
         private const val SAMPLE_RATE = 16000
+        private const val WAKE_WORD_PHRASE = "Hey Jarvis"
         private const val CHUNK_SAMPLES = 1600
         private const val PREROLL_SAMPLES = SAMPLE_RATE * 8 / 10
         private const val SPEECH_PEAK_THRESHOLD = 650

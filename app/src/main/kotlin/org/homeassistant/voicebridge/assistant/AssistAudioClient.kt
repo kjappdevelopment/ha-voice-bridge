@@ -25,11 +25,16 @@ class AssistAudioClient(private val context: Context) {
     private val http = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
 
     /** Open a run before collecting speech. [sendAudio] safely queues pre-roll while HA starts the run. */
-    fun open(baseUrl: String, accessToken: String, onStatus: (String) -> Unit = {}): StreamingRun {
+    fun open(
+        baseUrl: String,
+        accessToken: String,
+        onStatus: (String) -> Unit = {},
+        wakeWordPhrase: String? = null,
+    ): StreamingRun {
         require(accessToken.isNotBlank()) { "Sign in to Home Assistant first" }
         val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl)
         val wsUrl = safeBaseUrl.replaceFirst("^http".toRegex(), "ws") + "/api/websocket"
-        val run = StreamingRun(safeBaseUrl, accessToken, onStatus)
+        val run = StreamingRun(safeBaseUrl, accessToken, onStatus, wakeWordPhrase)
         run.socket = http.newWebSocket(Request.Builder().url(wsUrl).build(), run.listener)
         return run
     }
@@ -77,6 +82,7 @@ class AssistAudioClient(private val context: Context) {
         private val baseUrl: String,
         private val accessToken: String,
         private val onStatus: (String) -> Unit,
+        private val wakeWordPhrase: String?,
     ) : AutoCloseable {
         private val lock = Any()
         private val pendingAudio = ArrayDeque<ShortArray>()
@@ -97,9 +103,13 @@ class AssistAudioClient(private val context: Context) {
                 val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
                 when (msg.optString("type")) {
                     "auth_required" -> webSocket.send(JSONObject().put("type", "auth").put("access_token", accessToken).toString())
-                    "auth_ok" -> webSocket.send(JSONObject().put("id", ids.getAndIncrement()).put("type", "assist_pipeline/run")
-                        .put("start_stage", "stt").put("end_stage", "tts")
-                        .put("input", JSONObject().put("sample_rate", SAMPLE_RATE)).toString())
+                    "auth_ok" -> {
+                        val input = JSONObject().put("sample_rate", SAMPLE_RATE)
+                        wakeWordPhrase?.let { input.put("wake_word_phrase", it) }
+                        webSocket.send(JSONObject().put("id", ids.getAndIncrement()).put("type", "assist_pipeline/run")
+                            .put("start_stage", "stt").put("end_stage", "tts")
+                            .put("input", input).toString())
+                    }
                     "auth_invalid" -> fail("Home Assistant rejected this sign-in")
                     "result" -> if (!msg.optBoolean("success", true)) {
                         val error = msg.optJSONObject("error")
