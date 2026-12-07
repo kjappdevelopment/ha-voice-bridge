@@ -50,7 +50,6 @@ class HomeAssistantOAuth(private val context: Context) {
             .add("grant_type", "authorization_code")
             .add("code", code)
             .add("client_id", BuildConfig.OAUTH_CLIENT_ID_URL)
-            .add("redirect_uri", REDIRECT_URI)
             .build()
         val request = Request.Builder().url("$server/auth/token").post(form).build()
         val payload = client.newCall(request).execute().use { response ->
