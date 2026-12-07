@@ -27,6 +27,7 @@ Requires JDK 17 or 21, Android SDK 36, Android NDK 29.0.14206865, CMake 4.1.2, a
 ```
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+GitHub Actions also builds the debug APK for pushes and pull requests; each build artifact is available from its workflow run for 7 days.
 
 ## Set up
 
