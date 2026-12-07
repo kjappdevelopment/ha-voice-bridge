@@ -19,7 +19,7 @@ class AreaScopedSmartHomeCommand {
         deviceId: String?,
         utterance: String,
     ): String? {
-        val command = parseCommand(utterance) ?: return null
+        val command = parseCommand(utterance) ?: return clarifyUnsupportedTypedCommand(utterance)
         val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl).trimEnd('/')
         val device = deviceId?.takeIf { it.isNotBlank() }
             ?: return "I couldn't determine this device's Home Assistant room. Which room or device did you mean?"
@@ -96,8 +96,8 @@ class AreaScopedSmartHomeCommand {
     private fun parseCommand(utterance: String): ParsedCommand? {
         val text = utterance.trim().replace(Regex("[.!?]+$"), "").trim()
         val forms = listOf(
-            Regex("^(?:please\\s+)?(?:turn|switch|power)\\s+(on|off)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to true,
-            Regex("^(?:please\\s+)?(?:turn|switch|power)\\s+(?:the\\s+)?(.+?)\\s+(on|off)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to false,
+            Regex("^(?:(?:please|can you|could you|would you)\\s+)?(?:turn|switch|power)\\s+(on|off)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to true,
+            Regex("^(?:(?:please|can you|could you|would you)\\s+)?(?:turn|switch|power)\\s+(?:the\\s+)?(.+?)\\s+(on|off)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to false,
         )
         for ((regex, verbFirst) in forms) {
             val match = regex.matchEntire(text) ?: continue
@@ -108,7 +108,7 @@ class AreaScopedSmartHomeCommand {
             return ParsedCommand(target, service)
         }
 
-        val special = Regex("^(?:please\\s+)?(lock|unlock|open|close|start|stop|pause)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE)
+        val special = Regex("^(?:(?:please|can you|could you|would you)\\s+)?(lock|unlock|open|close|start|stop|pause)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE)
             .matchEntire(text) ?: return null
         val action = special.groupValues[1].lowercase()
         val noun = special.groupValues[2]
@@ -136,6 +136,17 @@ class AreaScopedSmartHomeCommand {
             else -> return null
         }
         return ParsedCommand(target, service)
+    }
+
+    private fun clarifyUnsupportedTypedCommand(utterance: String): String? {
+        val text = utterance.trim()
+        val hasAction = Regex(
+            "^(?:(?:please|can you|could you|would you)\\s+)?(?:turn|switch|power|dim|brighten|increase|decrease|open|close|lock|unlock|start|stop|pause|resume|set|activate|deactivate|arm|disarm)\\b",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(text)
+        if (!hasAction) return null
+        val target = TargetType.findMentioned(text) ?: return null
+        return "I found the ${target.label} type in this room, but I couldn't safely interpret that action. Please be more specific; I didn't change anything."
     }
 
     private data class ResolvedArea(val id: String, val name: String, val entities: List<Entity>)
@@ -185,6 +196,15 @@ class AreaScopedSmartHomeCommand {
                 val phrase = value.trim().lowercase().replace(Regex("\\s+"), " ")
                 return entries.firstOrNull { phrase in it.phrases }
                     ?: entries.firstOrNull { target -> target.phrases.any { phrase.endsWith(" $it") } }
+            }
+
+            fun findMentioned(value: String): TargetType? {
+                val text = value.lowercase()
+                return entries.firstOrNull { target ->
+                    target.phrases.any { phrase ->
+                        Regex("\\b${Regex.escape(phrase)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+                    }
+                }
             }
         }
     }
