@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Android's selected-assistant entry point and local-only microWakeWord monitor. */
 class BridgeVoiceInteractionService : VoiceInteractionService() {
     private val running = AtomicBoolean(false)
+    private val roomLightControl = AreaScopedLightControl()
     private var monitorThread: Thread? = null
     private lateinit var profileStore: ConnectionProfileStore
     private lateinit var credentials: CredentialStore
@@ -171,14 +172,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                             Log.i(TAG, "Initial STT completed; transcriptChars=${transcript.length}, conversation=${conversationId != null}")
                             if (transcript.isNotBlank()) {
                                 updateIndicator(BridgeVoiceInteractionSession.STATE_THINKING)
-                                val responseRun = client.runText(
-                                    baseUrl,
-                                    token,
-                                    AssistCommandScope.constrain(transcript),
-                                    conversationId,
-                                    hassDeviceId,
-                                    onStatus = ::onAssistStatus,
-                                )
+                                val responseRun = openResponseRun(client, baseUrl, token, transcript, conversationId, hassDeviceId, ::onAssistStatus)
                                 val response = try { responseRun.awaitCompletion() } finally { responseRun.close() }
                                 val responseConversation = responseRun.conversationId() ?: conversationId
                                 Log.i(TAG, "Initial response completed; conversation=${responseConversation != null}")
@@ -317,10 +311,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             Log.i(TAG, "Follow-up transcribed; chars=${transcript.length}, directed=${soundsDirectedAtAssistant(transcript, context)}")
             if (!soundsDirectedAtAssistant(transcript, context)) continue
 
-            val responseRun = client.runText(
-                baseUrl, token, AssistCommandScope.constrain(transcript), conversationId, deviceId,
-                onStatus = { Log.i(TAG, it) },
-            )
+            val responseRun = openResponseRun(client, baseUrl, token, transcript, conversationId, deviceId) { Log.i(TAG, it) }
             val response = try {
                 responseRun.awaitCompletion()
             } finally { responseRun.close() }
@@ -330,6 +321,28 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             Log.i(TAG, "Follow-up response completed; conversation window reopened")
         }
         Log.i(TAG, "Conversation follow-up window ended")
+    }
+
+    private fun openResponseRun(
+        client: AssistAudioClient,
+        baseUrl: String,
+        token: String,
+        transcript: String,
+        conversationId: String?,
+        deviceId: String?,
+        onStatus: (String) -> Unit,
+    ): AssistAudioClient.StreamingRun {
+        val roomLightResponse = runCatching {
+            roomLightControl.executeIfSimpleRoomLightCommand(baseUrl, token, deviceId, transcript)
+        }.onFailure { Log.e(TAG, "Could not safely resolve room lights; refusing the broad Assist action", it) }
+            .getOrElse { "I couldn't safely verify this device's room, so I didn't change any lights." }
+
+        return if (roomLightResponse != null) {
+            Log.i(TAG, "Handled simple light command using only the current Home Assistant device area")
+            client.runTts(baseUrl, token, roomLightResponse, conversationId, deviceId, onStatus)
+        } else {
+            client.runText(baseUrl, token, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
+        }
     }
 
     /** Records one utterance locally; ambient audio is not sent to HA unless it crosses this VAD. */

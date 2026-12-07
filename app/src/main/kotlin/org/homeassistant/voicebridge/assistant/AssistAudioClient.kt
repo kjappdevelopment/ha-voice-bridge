@@ -55,6 +55,24 @@ class AssistAudioClient(private val context: Context) {
         onStatus: (String) -> Unit = {},
     ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "intent", "tts", null, text, conversationId, deviceId)
 
+    fun runTts(
+        baseUrl: String,
+        accessToken: String,
+        text: String,
+        conversationId: String?,
+        deviceId: String?,
+        onStatus: (String) -> Unit = {},
+    ): StreamingRun {
+        val run = openPipeline(baseUrl, accessToken, onStatus, "tts", "tts", null, text, conversationId, deviceId)
+        try {
+            run.awaitRunStart()
+            return run
+        } catch (e: Exception) {
+            run.close()
+            throw e
+        }
+    }
+
     private fun openPipeline(
         baseUrl: String,
         accessToken: String,
@@ -103,7 +121,13 @@ class AssistAudioClient(private val context: Context) {
             stream.transcript().trim() to stream.conversationId()
         } finally { stream.close() }
         check(transcript.isNotBlank()) { "No speech was recognized" }
-        val responseRun = runText(baseUrl, accessToken, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
+        val safeRoomLightResponse = runCatching {
+            AreaScopedLightControl().executeIfSimpleRoomLightCommand(baseUrl, accessToken, deviceId, transcript)
+        }.onFailure { Log.e(TAG, "Could not safely resolve room lights", it) }
+            .getOrElse { "I couldn't safely verify this device's room, so I didn't change any lights." }
+        val responseRun = if (safeRoomLightResponse != null) {
+            runTts(baseUrl, accessToken, safeRoomLightResponse, conversationId, deviceId, onStatus)
+        } else runText(baseUrl, accessToken, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
         try { responseRun.awaitCompletion() } finally { responseRun.close() }
     }
 
@@ -171,7 +195,7 @@ class AssistAudioClient(private val context: Context) {
                 when (msg.optString("type")) {
                     "auth_required" -> webSocket.send(JSONObject().put("type", "auth").put("access_token", accessToken).toString())
                     "auth_ok" -> {
-                        val input = if (startStage == "intent") JSONObject().put("text", inputText.orEmpty())
+                        val input = if (startStage == "intent" || startStage == "tts") JSONObject().put("text", inputText.orEmpty())
                         else JSONObject().put("sample_rate", SAMPLE_RATE).also { input -> wakeWordPhrase?.let { input.put("wake_word_phrase", it) } }
                         val command = JSONObject().put("id", ids.getAndIncrement()).put("type", "assist_pipeline/run")
                             .put("start_stage", startStage).put("end_stage", endStage).put("input", input)
