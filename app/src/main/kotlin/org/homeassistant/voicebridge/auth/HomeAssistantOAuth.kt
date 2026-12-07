@@ -8,7 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.homeassistant.voicebridge.BuildConfig
 import org.homeassistant.voicebridge.assistant.BridgeVoiceInteractionService
-import org.homeassistant.voicebridge.network.normalizeBaseUrl
+import org.homeassistant.voicebridge.network.requireSafeHomeAssistantUrl
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Base64
@@ -20,7 +20,7 @@ class HomeAssistantOAuth(private val context: Context) {
     private val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
 
     fun begin(baseUrl: String) {
-        val normalized = normalizeBaseUrl(baseUrl) ?: error("Enter a valid Home Assistant URL first")
+        val normalized = requireSafeHomeAssistantUrl(baseUrl)
         val clientId = BuildConfig.OAUTH_CLIENT_ID_URL.takeIf { it.startsWith("https://") }
             ?: error("This build has no HTTPS OAuth client ID URL configured")
         val stateBytes = ByteArray(32).also(SecureRandom()::nextBytes)
@@ -77,7 +77,7 @@ class HomeAssistantOAuth(private val context: Context) {
             .add("refresh_token", credentials.getRefreshToken())
             .add("client_id", BuildConfig.OAUTH_CLIENT_ID_URL)
             .build()
-        val request = Request.Builder().url("${normalizeBaseUrl(baseUrl) ?: error("Invalid Home Assistant URL")}/auth/token").post(form).build()
+        val request = Request.Builder().url("${requireSafeHomeAssistantUrl(baseUrl)}/auth/token").post(form).build()
         val payload = client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("Home Assistant session expired. Sign in again.")
             JSONObject(response.body?.string() ?: error("Home Assistant returned an empty token response"))

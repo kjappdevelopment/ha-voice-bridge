@@ -13,6 +13,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import org.homeassistant.voicebridge.network.requireSafeHomeAssistantUrl
 import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
@@ -26,8 +27,9 @@ class AssistAudioClient(private val context: Context) {
     /** Open a run before collecting speech. [sendAudio] safely queues pre-roll while HA starts the run. */
     fun open(baseUrl: String, accessToken: String, onStatus: (String) -> Unit = {}): StreamingRun {
         require(accessToken.isNotBlank()) { "Sign in to Home Assistant first" }
-        val wsUrl = baseUrl.replaceFirst("^http".toRegex(), "ws") + "/api/websocket"
-        val run = StreamingRun(baseUrl, accessToken, onStatus)
+        val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl)
+        val wsUrl = safeBaseUrl.replaceFirst("^http".toRegex(), "ws") + "/api/websocket"
+        val run = StreamingRun(safeBaseUrl, accessToken, onStatus)
         run.socket = http.newWebSocket(Request.Builder().url(wsUrl).build(), run.listener)
         return run
     }
@@ -202,8 +204,15 @@ class AssistAudioClient(private val context: Context) {
             val path = tts?.optString("url").orEmpty()
             if (path.isBlank()) return
             ttsPlaybackRequested = true
-            val audioUrl = if (path.startsWith("http")) path else baseUrl.trimEnd('/') + "/" + path.trimStart('/')
             runCatching {
+                val audioUrl = requireSafeHomeAssistantUrl(if (path.startsWith("http")) path else baseUrl.trimEnd('/') + "/" + path.trimStart('/'))
+                val audioUri = android.net.Uri.parse(audioUrl)
+                val serverUri = android.net.Uri.parse(baseUrl)
+                val audioPort = audioUri.port.takeIf { it >= 0 } ?: if (audioUri.scheme == "https") 443 else 80
+                val serverPort = serverUri.port.takeIf { it >= 0 } ?: if (serverUri.scheme == "https") 443 else 80
+                check(audioUri.scheme == serverUri.scheme && audioUri.host.equals(serverUri.host, ignoreCase = true) && audioPort == serverPort) {
+                    "Refusing TTS audio from a different server"
+                }
                 val request = Request.Builder().url(audioUrl).header("Authorization", "Bearer $accessToken").build()
                 http.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "TTS audio request failed (${response.code})" }

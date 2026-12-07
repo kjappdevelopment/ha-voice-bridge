@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 
 /** Home Assistant addresses and the local network that should use the internal address. */
 data class ConnectionProfile(
@@ -71,8 +74,40 @@ fun normalizeBaseUrl(value: String): String? {
     if (trimmed.isBlank()) return null
     val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
     val uri = runCatching { android.net.Uri.parse(withScheme) }.getOrNull() ?: return null
-    if (uri.scheme !in setOf("http", "https") || uri.host.isNullOrBlank()) return null
+    if (uri.scheme !in setOf("http", "https") || uri.host.isNullOrBlank() || uri.userInfo != null) return null
     return uri.buildUpon().encodedPath(uri.encodedPath?.trimEnd('/').orEmpty()).clearQuery().fragment(null).build().toString().trimEnd('/')
+}
+
+/** Only allow cleartext credentials on obvious local hostnames or private IP addresses. */
+fun requireSafeHomeAssistantUrl(value: String): String {
+    val normalized = normalizeBaseUrl(value) ?: error("Enter a valid Home Assistant URL")
+    val uri = android.net.Uri.parse(normalized)
+    if (uri.scheme == "https" || isLocalHost(uri.host.orEmpty())) return normalized
+    error("Use HTTPS for remote Home Assistant URLs. Plain HTTP is allowed only on a local network.")
+}
+
+private fun isLocalHost(host: String): Boolean {
+    val lower = host.lowercase().trimEnd('.')
+    if (lower == "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local") ||
+        lower.endsWith(".lan") || lower.endsWith(".internal") || lower.endsWith(".home") ||
+        lower.endsWith(".home.arpa") || !lower.contains('.')) return true
+    val octets = lower.split('.')
+    if (octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 }) {
+        val ip = octets.map(String::toInt)
+        return ip[0] == 10 || ip[0] == 127 ||
+            (ip[0] == 172 && ip[1] in 16..31) ||
+            (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 169 && ip[1] == 254)
+    }
+    if (':' in lower) {
+        val address = runCatching { InetAddress.getByName(lower) }.getOrNull() ?: return false
+        if (address is Inet6Address) {
+            val first = address.address.first().toInt() and 0xff
+            return address.isLoopbackAddress || address.isLinkLocalAddress || (first and 0xfe) == 0xfc
+        }
+        return address is Inet4Address && (address.isSiteLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress)
+    }
+    return false
 }
 
 private fun JSONArray?.toStringSet(): Set<String> = buildList {
