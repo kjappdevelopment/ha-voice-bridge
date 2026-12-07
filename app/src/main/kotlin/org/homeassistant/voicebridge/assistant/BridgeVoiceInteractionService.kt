@@ -10,6 +10,8 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.service.voice.VoiceInteractionService
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -17,6 +19,7 @@ import io.homeassistant.companion.android.microwakeword.MicroWakeWord
 import kotlinx.coroutines.runBlocking
 import org.homeassistant.voicebridge.auth.CredentialStore
 import org.homeassistant.voicebridge.auth.HomeAssistantOAuth
+import org.homeassistant.voicebridge.auth.MobileAppRegistration
 import org.homeassistant.voicebridge.network.ConnectionProfileStore
 import org.homeassistant.voicebridge.network.UrlReachability
 import org.json.JSONObject
@@ -101,7 +104,14 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                         Thread.sleep(2500)
                         continue
                     }
-                    val connection = connectionResult.getOrThrow()
+                    val (baseUrl, token) = connectionResult.getOrThrow()
+                    val hassDeviceId = runCatching {
+                        MobileAppRegistration(applicationContext).ensureRegistered(
+                            baseUrl,
+                            token,
+                            credentials.deviceName().ifBlank { tabletDeviceName() },
+                        )
+                    }.onFailure { Log.w(TAG, "Could not register this tablet as a Home Assistant device", it) }.getOrNull()
                     val minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                     if (minBuffer <= 0) error("This device cannot record 16 kHz mono audio")
                     val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, 6400))
@@ -111,17 +121,23 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                         if (preRoll != null && running.get()) {
                             Log.i(TAG, "Local wake word detected; opening Assist and streaming audio")
                             val stream = AssistAudioClient(applicationContext).open(
-                                connection.first,
-                                connection.second,
+                                baseUrl,
+                                token,
                                 onStatus = { Log.i(TAG, it) },
                                 wakeWordPhrase = WAKE_WORD_PHRASE,
+                                deviceId = hassDeviceId,
                             )
                             try {
                                 preRoll.forEach(stream::sendAudio)
                                 captureCommand(recorder, stream)
                                 stream.finishAudio()
                                 runCatching { recorder.stop() }
-                                stream.awaitCompletion()
+                                val response = stream.awaitCompletion()
+                                Log.i(TAG, "Initial Assist run completed; transcriptChars=${stream.transcript().length}, conversation=${stream.conversationId() != null}")
+                                val conversationId = stream.conversationId()
+                                if (!conversationId.isNullOrBlank()) {
+                                    continueConversation(recorder, baseUrl, token, hassDeviceId, conversationId, stream.transcript(), response)
+                                }
                             } finally { stream.close() }
                             detector.reset()
                         }
@@ -187,6 +203,104 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         Log.i(TAG, "Command capture ended after ${elapsedMs} ms; commandSpeechDetected=$speechDetected")
     }
 
+    /** Keeps the microphone open for a short follow-up window after each spoken response. */
+    private fun continueConversation(
+        recorder: AudioRecord,
+        baseUrl: String,
+        token: String,
+        deviceId: String?,
+        initialConversationId: String,
+        initialTranscript: String,
+        initialResponse: String,
+    ) {
+        var conversationId = initialConversationId
+        var context = "$initialTranscript $initialResponse"
+        var deadline = SystemClock.elapsedRealtime() + FOLLOW_UP_WINDOW_MS
+        val client = AssistAudioClient(applicationContext)
+
+        while (running.get() && SystemClock.elapsedRealtime() < deadline) {
+            val utterance = try {
+                recorder.startRecording()
+                captureFollowUp(recorder, deadline)
+            } finally {
+                runCatching { if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop() }
+            } ?: break
+
+            val transcriptRun = client.openTranscription(
+                baseUrl, token, conversationId, deviceId,
+                onStatus = { Log.i(TAG, it) },
+            )
+            val transcript = try {
+                transcriptRun.awaitRunStart()
+                utterance.forEach(transcriptRun::sendAudio)
+                transcriptRun.finishAudio()
+                transcriptRun.awaitCompletion(timeoutSeconds = 40)
+                transcriptRun.transcript().trim()
+            } finally { transcriptRun.close() }
+
+            if (transcript.isBlank()) continue
+            Log.i(TAG, "Follow-up transcribed; chars=${transcript.length}, directed=${soundsDirectedAtAssistant(transcript, context)}")
+            if (!soundsDirectedAtAssistant(transcript, context)) continue
+
+            val responseRun = client.runText(
+                baseUrl, token, transcript, conversationId, deviceId,
+                onStatus = { Log.i(TAG, it) },
+            )
+            val response = try {
+                responseRun.awaitCompletion()
+            } finally { responseRun.close() }
+            conversationId = responseRun.conversationId() ?: conversationId
+            context = "$transcript $response"
+            deadline = SystemClock.elapsedRealtime() + FOLLOW_UP_WINDOW_MS
+            Log.i(TAG, "Follow-up response completed; conversation window reopened")
+        }
+        Log.i(TAG, "Conversation follow-up window ended")
+    }
+
+    /** Records one utterance locally; ambient audio is not sent to HA unless it crosses this VAD. */
+    private fun captureFollowUp(recorder: AudioRecord, deadline: Long): List<ShortArray>? {
+        val chunk = ShortArray(CHUNK_SAMPLES)
+        val utterance = ArrayList<ShortArray>()
+        var speechDetected = false
+        var quietMs = 0
+        while (running.get() && SystemClock.elapsedRealtime() < deadline) {
+            val count = recorder.read(chunk, 0, chunk.size)
+            if (count <= 0) continue
+            val frame = chunk.copyOf(count)
+            var peak = 0
+            for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
+            if (peak > SPEECH_PEAK_THRESHOLD) {
+                speechDetected = true
+                quietMs = 0
+            } else if (speechDetected) {
+                quietMs += count * 1000 / SAMPLE_RATE
+            }
+            if (speechDetected) utterance += frame
+            if (speechDetected && quietMs >= END_SILENCE_MS) return utterance
+        }
+        return utterance.takeIf { speechDetected }
+    }
+
+    /** Accepts wake-word calls, clear home-control commands, and context-linked follow-ups. */
+    private fun soundsDirectedAtAssistant(utterance: String, previousContext: String): Boolean {
+        val text = utterance.lowercase().replace(Regex("[^a-z0-9' ]"), " ").trim().replace(Regex("\\s+"), " ")
+        if (text.isBlank()) return false
+        if (Regex("^(hey )?jarvis\\b").containsMatchIn(text)) return true
+        if (Regex("^(please )?(turn|switch|set|change|open|close|lock|unlock|dim|brighten|increase|decrease|start|stop|pause|resume|play|activate|deactivate|arm|disarm)\\b").containsMatchIn(text)) return true
+        val stopWords = setOf("what", "when", "where", "which", "about", "that", "this", "with", "from", "have", "does", "your", "please", "could", "would", "should", "there", "they", "them", "then", "into", "just", "want", "like")
+        val contextWords = previousContext.lowercase().split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 4 && it !in stopWords }.toSet()
+        val words = text.split(' ').toSet()
+        val contextMatch = words.intersect(contextWords).isNotEmpty()
+        if (contextMatch && Regex("^(and |also |what about |how about |what if |can you |could you |would you |is it |are they |will it |does it |what's |what is |where is )").containsMatchIn(text)) return true
+        if (Regex("^(what's|what is|how's|how is|tell me|give me).*(weather|forecast|temperature|time|date|news|sunrise|sunset)").containsMatchIn(text)) return true
+        return false
+    }
+
+    private fun tabletDeviceName(): String = runCatching {
+        Settings.Global.getString(contentResolver, "device_name")
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: Build.MODEL.ifBlank { "Android device" }
+
     companion object {
         const val ACTION_CONFIGURATION_CHANGED = "org.homeassistant.voicebridge.CONFIGURATION_CHANGED"
         private const val TAG = "VoiceBridge"
@@ -197,5 +311,6 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val SPEECH_PEAK_THRESHOLD = 650
         private const val END_SILENCE_MS = 420
         private const val COMMAND_START_TIMEOUT_MS = 5000
+        private const val FOLLOW_UP_WINDOW_MS = 10_000L
     }
 }

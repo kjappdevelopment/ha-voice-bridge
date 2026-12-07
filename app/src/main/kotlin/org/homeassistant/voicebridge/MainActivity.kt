@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private var internalInput by mutableStateOf("")
     private var externalInput by mutableStateOf("")
     private var wifiInput by mutableStateOf("")
+    private var deviceNameInput by mutableStateOf("")
     private var conversation by mutableStateOf("")
     private var talking by mutableStateOf(false)
     private var assistantSelected by mutableStateOf(false)
@@ -79,6 +81,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         store = ConnectionProfileStore(applicationContext)
         credentials = CredentialStore(applicationContext)
+        deviceNameInput = credentials.deviceName().ifBlank {
+            Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: Build.MODEL
+        }
         profile = store.load()
         profile?.let {
             urlInput = it.primaryUrl
@@ -133,6 +138,13 @@ class MainActivity : ComponentActivity() {
                                     value = wifiInput,
                                     onValueChange = { wifiInput = it },
                                     label = { Text("Home Wi-Fi names (comma-separated)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = deviceNameInput,
+                                    onValueChange = { deviceNameInput = it },
+                                    label = { Text("Device name in Home Assistant") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -191,6 +203,7 @@ class MainActivity : ComponentActivity() {
         )
         profile = current
         store.save(current)
+        credentials.saveDeviceName(deviceNameInput)
         sendBroadcast(Intent(BridgeVoiceInteractionService.ACTION_CONFIGURATION_CHANGED).setPackage(packageName))
         status = "Saved Home Assistant connection"
     }
@@ -238,7 +251,21 @@ class MainActivity : ComponentActivity() {
                 val candidates = saved.candidates(store.currentWifiSsid()).ifEmpty { listOf(saved.primaryUrl) }
                 val reachable = org.homeassistant.voicebridge.network.UrlReachability().firstReachable(candidates) ?: candidates.first()
                 val accessToken = withContext(Dispatchers.IO) { HomeAssistantOAuth(applicationContext).validAccessToken(reachable) }
-                val reply = AssistAudioClient(this@MainActivity).run(reachable, accessToken, onStatus = { message -> runOnUiThread { status = message } })
+                val hassDeviceId = withContext(Dispatchers.IO) {
+                    runCatching {
+                        org.homeassistant.voicebridge.auth.MobileAppRegistration(applicationContext).ensureRegistered(
+                            reachable,
+                            accessToken,
+                            credentials.deviceName().ifBlank { Build.MODEL },
+                        )
+                    }.getOrNull()
+                }
+                val reply = AssistAudioClient(this@MainActivity).run(
+                    reachable,
+                    accessToken,
+                    onStatus = { message -> runOnUiThread { status = message } },
+                    deviceId = hassDeviceId,
+                )
                 conversation = reply
                 status = "Ready"
             } catch (e: Exception) {

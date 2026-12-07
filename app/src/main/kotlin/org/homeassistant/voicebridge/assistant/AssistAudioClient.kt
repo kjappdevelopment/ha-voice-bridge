@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -30,18 +31,69 @@ class AssistAudioClient(private val context: Context) {
         accessToken: String,
         onStatus: (String) -> Unit = {},
         wakeWordPhrase: String? = null,
+        conversationId: String? = null,
+        deviceId: String? = null,
+    ): StreamingRun {
+        return openPipeline(baseUrl, accessToken, onStatus, "stt", "tts", wakeWordPhrase, null, conversationId, deviceId)
+    }
+
+    fun openTranscription(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String?,
+        deviceId: String?,
+        onStatus: (String) -> Unit = {},
+    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "stt", "stt", null, null, conversationId, deviceId)
+
+    fun openText(
+        baseUrl: String,
+        accessToken: String,
+        text: String,
+        conversationId: String?,
+        deviceId: String?,
+        onStatus: (String) -> Unit = {},
+    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "intent", "tts", null, text, conversationId, deviceId)
+
+    private fun openPipeline(
+        baseUrl: String,
+        accessToken: String,
+        onStatus: (String) -> Unit,
+        startStage: String,
+        endStage: String,
+        wakeWordPhrase: String?,
+        inputText: String?,
+        conversationId: String?,
+        deviceId: String?,
     ): StreamingRun {
         require(accessToken.isNotBlank()) { "Sign in to Home Assistant first" }
         val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl)
         val wsUrl = safeBaseUrl.replaceFirst("^http".toRegex(), "ws") + "/api/websocket"
-        val run = StreamingRun(safeBaseUrl, accessToken, onStatus, wakeWordPhrase)
+        val run = StreamingRun(safeBaseUrl, accessToken, onStatus, startStage, endStage, wakeWordPhrase, inputText, conversationId, deviceId)
         run.socket = http.newWebSocket(Request.Builder().url(wsUrl).build(), run.listener)
         return run
     }
 
+    fun runText(
+        baseUrl: String,
+        accessToken: String,
+        text: String,
+        conversationId: String?,
+        deviceId: String?,
+        onStatus: (String) -> Unit = {},
+    ): StreamingRun {
+        val run = openText(baseUrl, accessToken, text, conversationId, deviceId, onStatus)
+        try {
+            run.awaitRunStart()
+            return run
+        } catch (e: Exception) {
+            run.close()
+            throw e
+        }
+    }
+
     /** Push-to-talk wrapper; the always-on monitor uses [open] and sends audio live from its existing recorder. */
-    suspend fun run(baseUrl: String, accessToken: String, onStatus: (String) -> Unit): String = withContext(Dispatchers.IO) {
-        val stream = open(baseUrl, accessToken, onStatus)
+    suspend fun run(baseUrl: String, accessToken: String, onStatus: (String) -> Unit, deviceId: String? = null): String = withContext(Dispatchers.IO) {
+        val stream = open(baseUrl, accessToken, onStatus, deviceId = deviceId)
         try {
             stream.awaitRunStart()
             captureToStream(stream, onStatus)
@@ -82,7 +134,12 @@ class AssistAudioClient(private val context: Context) {
         private val baseUrl: String,
         private val accessToken: String,
         private val onStatus: (String) -> Unit,
+        private val startStage: String,
+        private val endStage: String,
         private val wakeWordPhrase: String?,
+        private val inputText: String?,
+        private val requestedConversationId: String?,
+        private val deviceId: String?,
     ) : AutoCloseable {
         private val lock = Any()
         private val pendingAudio = ArrayDeque<ShortArray>()
@@ -94,8 +151,11 @@ class AssistAudioClient(private val context: Context) {
         @Volatile private var sttStarted = false
         @Volatile private var audioEnded = false
         @Volatile private var errorMessage: String? = null
-        @Volatile private var resultText = ""
+        @Volatile private var transcriptionText = ""
+        @Volatile private var responseText = ""
+        @Volatile private var conversationId = requestedConversationId
         @Volatile private var ttsPlaybackRequested = false
+        @Volatile private var audioPacketLogged = false
         @Volatile private var player: MediaPlayer? = null
         internal var socket: WebSocket? = null
 
@@ -105,11 +165,13 @@ class AssistAudioClient(private val context: Context) {
                 when (msg.optString("type")) {
                     "auth_required" -> webSocket.send(JSONObject().put("type", "auth").put("access_token", accessToken).toString())
                     "auth_ok" -> {
-                        val input = JSONObject().put("sample_rate", SAMPLE_RATE)
-                        wakeWordPhrase?.let { input.put("wake_word_phrase", it) }
-                        webSocket.send(JSONObject().put("id", ids.getAndIncrement()).put("type", "assist_pipeline/run")
-                            .put("start_stage", "stt").put("end_stage", "tts")
-                            .put("input", input).toString())
+                        val input = if (startStage == "intent") JSONObject().put("text", inputText.orEmpty())
+                        else JSONObject().put("sample_rate", SAMPLE_RATE).also { input -> wakeWordPhrase?.let { input.put("wake_word_phrase", it) } }
+                        val command = JSONObject().put("id", ids.getAndIncrement()).put("type", "assist_pipeline/run")
+                            .put("start_stage", startStage).put("end_stage", endStage).put("input", input)
+                        conversationId?.let { command.put("conversation_id", it) }
+                        deviceId?.let { command.put("device_id", it) }
+                        webSocket.send(command.toString())
                     }
                     "auth_invalid" -> fail("Home Assistant rejected this sign-in")
                     "result" -> if (!msg.optBoolean("success", true)) {
@@ -128,10 +190,13 @@ class AssistAudioClient(private val context: Context) {
         private fun handleEvent(webSocket: WebSocket, msg: JSONObject) {
             val event = msg.optJSONObject("event") ?: return
             val data = event.optJSONObject("data") ?: JSONObject()
-            when (event.optString("type")) {
+            val eventType = event.optString("type")
+            when (eventType) {
                 "run-start" -> {
                     val id = data.optJSONObject("runner_data")?.optInt("stt_binary_handler_id", -1) ?: -1
-                    if (id < 0) {
+                    data.optString("conversation_id").takeIf { it.isNotBlank() }?.let { conversationId = it }
+                    Log.i(TAG, "Assist run-start stage=$startStage handler=$id conversation=${conversationId != null}")
+                    if (startStage == "stt" && id < 0) {
                         fail("Home Assistant did not provide an audio stream handler")
                         return
                     }
@@ -141,6 +206,7 @@ class AssistAudioClient(private val context: Context) {
                     runStarted.countDown()
                 }
                 "stt-start" -> {
+                    Log.i(TAG, "Assist STT started; handler=$handlerId")
                     synchronized(lock) {
                         sttStarted = true
                         while (pendingAudio.isNotEmpty() && handlerId >= 0) sendSamplesLocked(pendingAudio.removeFirst())
@@ -149,15 +215,22 @@ class AssistAudioClient(private val context: Context) {
                     onStatus("Listening…")
                 }
                 "stt-vad-start" -> onStatus("Hearing you…")
-                "stt-end" -> data.optJSONObject("stt_output")?.optString("text")?.let { resultText = it }
+                "stt-end" -> data.optJSONObject("stt_output")?.optString("text")?.let {
+                    transcriptionText = it
+                    Log.i(TAG, "Assist STT ended; transcriptChars=${it.length}")
+                }
                 "intent-end" -> {
                     val speech = data.optJSONObject("intent_output")?.optJSONObject("response")
                         ?.optJSONObject("speech")?.optJSONObject("plain")?.optString("speech")
-                    if (!speech.isNullOrBlank()) resultText = speech
+                    if (!speech.isNullOrBlank()) responseText = speech
                 }
                 "tts-end" -> playResponse(data.optJSONObject("tts_output"))
-                "error" -> errorMessage = data.optString("message", "Assist pipeline error")
+                "error" -> {
+                    errorMessage = data.optString("message", "Assist pipeline error")
+                    Log.w(TAG, "Assist pipeline error: $errorMessage")
+                }
                 "run-end" -> {
+                    Log.i(TAG, "Assist run-end stage=$startStage transcriptChars=${transcriptionText.length}")
                     runFinished.countDown()
                 }
             }
@@ -194,8 +267,11 @@ class AssistAudioClient(private val context: Context) {
             Thread.sleep(250)
             errorMessage?.let { throw IllegalStateException(it) }
             if (ttsPlaybackRequested) playbackFinished.await(45, TimeUnit.SECONDS)
-            return resultText.ifBlank { "Done" }
+            return responseText.ifBlank { transcriptionText }.ifBlank { "Done" }
         }
+
+        fun transcript(): String = transcriptionText
+        fun conversationId(): String? = conversationId
 
         private fun sendSamplesLocked(samples: ShortArray) {
             val handler = handlerId
@@ -210,6 +286,10 @@ class AssistAudioClient(private val context: Context) {
                     val value = samples[offset + i].toInt()
                     payload[i * 2 + 1] = value.toByte()
                     payload[i * 2 + 2] = (value shr 8).toByte()
+                }
+                if (!audioPacketLogged) {
+                    audioPacketLogged = true
+                    Log.i(TAG, "Sending first Assist audio packet; handler=$handler bytes=${payload.size}")
                 }
                 if (!ws.send(ByteString.of(*payload))) errorMessage = "Could not queue audio for Home Assistant"
                 offset += count
@@ -263,6 +343,7 @@ class AssistAudioClient(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "VoiceBridge"
         const val SAMPLE_RATE = 16000
         private const val MAX_PACKET_SAMPLES = 3200
         private const val END_SILENCE_MS = 420

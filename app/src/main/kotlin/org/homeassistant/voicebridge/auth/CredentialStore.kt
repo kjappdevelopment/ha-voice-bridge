@@ -19,6 +19,27 @@ class CredentialStore(context: Context) {
     fun getRefreshToken(): String = prefs.getString("refresh_token", "").orEmpty()
     fun getExpiresAt(): Long = prefs.getLong("expires_at", 0L)
     fun hasRefreshToken(): Boolean = getRefreshToken().isNotBlank()
+    fun deviceId(): String {
+        val existing = prefs.getString("mobile_app_device_id", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("mobile_app_device_id", created).commit()
+        return prefs.getString("mobile_app_device_id", created).orEmpty()
+    }
+    fun deviceName(): String = prefs.getString("mobile_app_device_name", "").orEmpty()
+    fun saveDeviceName(name: String) { prefs.edit().putString("mobile_app_device_name", name.trim()).apply() }
+    fun registeredDeviceId(server: String): String =
+        if (prefs.getString("mobile_app_server", "") == server) prefs.getString("mobile_app_hass_device_id", "").orEmpty() else ""
+    fun saveMobileAppRegistration(server: String, webhookId: String, hassDeviceId: String, name: String) {
+        prefs.edit()
+            .putString("mobile_app_server", server)
+            .putString("mobile_app_webhook_id", webhookId)
+            .putString("mobile_app_hass_device_id", hassDeviceId)
+            .putString("mobile_app_device_name", name)
+            .apply()
+    }
+    fun registeredDeviceName(server: String): String =
+        if (prefs.getString("mobile_app_server", "") == server) prefs.getString("mobile_app_device_name", "").orEmpty() else ""
     fun saveTokens(accessToken: String, refreshToken: String, expiresInSeconds: Long) {
         prefs.edit()
             .putString("access_token", accessToken)
