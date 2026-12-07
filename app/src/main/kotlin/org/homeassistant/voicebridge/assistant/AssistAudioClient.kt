@@ -91,6 +91,7 @@ class AssistAudioClient(private val context: Context) {
         private val playbackFinished = CountDownLatch(1)
         private val ids = AtomicInteger(1)
         @Volatile private var handlerId = -1
+        @Volatile private var sttStarted = false
         @Volatile private var audioEnded = false
         @Volatile private var errorMessage: String? = null
         @Volatile private var resultText = ""
@@ -136,11 +137,16 @@ class AssistAudioClient(private val context: Context) {
                     }
                     synchronized(lock) {
                         handlerId = id
+                    }
+                    runStarted.countDown()
+                }
+                "stt-start" -> {
+                    synchronized(lock) {
+                        sttStarted = true
                         while (pendingAudio.isNotEmpty() && handlerId >= 0) sendSamplesLocked(pendingAudio.removeFirst())
                         if (audioEnded && handlerId >= 0) sendAudioEndLocked()
                     }
                     onStatus("Listening…")
-                    runStarted.countDown()
                 }
                 "stt-vad-start" -> onStatus("Hearing you…")
                 "stt-end" -> data.optJSONObject("stt_output")?.optString("text")?.let { resultText = it }
@@ -160,14 +166,14 @@ class AssistAudioClient(private val context: Context) {
         /** Sends immediately once run-start provides the binary handler; otherwise preserves ordered pre-roll. */
         fun sendAudio(samples: ShortArray) {
             synchronized(lock) {
-                if (handlerId < 0) pendingAudio.addLast(samples.copyOf()) else sendSamplesLocked(samples)
+                if (!sttStarted || handlerId < 0) pendingAudio.addLast(samples.copyOf()) else sendSamplesLocked(samples)
             }
         }
 
         fun finishAudio() {
             synchronized(lock) {
                 audioEnded = true
-                if (handlerId >= 0) sendAudioEndLocked()
+                if (sttStarted && handlerId >= 0) sendAudioEndLocked()
             }
         }
 
@@ -194,7 +200,7 @@ class AssistAudioClient(private val context: Context) {
         private fun sendSamplesLocked(samples: ShortArray) {
             val handler = handlerId
             val ws = socket
-            if (handler < 0 || ws == null || samples.isEmpty()) return
+            if (!sttStarted || handler < 0 || ws == null || samples.isEmpty()) return
             var offset = 0
             while (offset < samples.size) {
                 val count = minOf(MAX_PACKET_SAMPLES, samples.size - offset)
