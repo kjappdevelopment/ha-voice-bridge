@@ -1,5 +1,7 @@
 # Voice Bridge for Home Assistant
 
+[![Android debug build](https://github.com/kjappdevelopment/ha-voice-bridge/actions/workflows/android-debug.yml/badge.svg?branch=main)](https://github.com/kjappdevelopment/ha-voice-bridge/actions/workflows/android-debug.yml)
+
 An experimental Android voice client for Home Assistant Assist. The goal is a fast, local wake word with audio sent to the user's own Home Assistant instance only after activation.
 
 ## Current state
