@@ -101,7 +101,11 @@ class AssistAudioClient(private val context: Context) {
                         .put("start_stage", "stt").put("end_stage", "tts")
                         .put("input", JSONObject().put("sample_rate", SAMPLE_RATE)).toString())
                     "auth_invalid" -> fail("Home Assistant rejected this sign-in")
-                    "result" -> handleEvent(webSocket, msg)
+                    "result" -> if (!msg.optBoolean("success", true)) {
+                        val error = msg.optJSONObject("error")
+                        fail(error?.optString("message") ?: "Home Assistant rejected the Assist request")
+                    }
+                    "event" -> handleEvent(webSocket, msg)
                 }
             }
 
