@@ -48,7 +48,7 @@ class HomeAssistantDiscovery(context: Context) {
     }
 }
 
-/** Checks a URL without requiring credentials; Home Assistant returns 401 for `/api/`. */
+/** Checks server reachability without probing the authenticated API or generating auth warnings. */
 class UrlReachability {
     private val client = OkHttpClient.Builder()
         .connectTimeout(1400, TimeUnit.MILLISECONDS)
@@ -58,7 +58,7 @@ class UrlReachability {
 
     suspend fun firstReachable(urls: List<String>): String? = withContext(Dispatchers.IO) {
         for (base in urls) {
-            val request = Request.Builder().url("$base/api/").get().build()
+            val request = Request.Builder().url("${base.trimEnd('/')}/").get().build()
             val reachable = runCatching { client.newCall(request).execute().use { it.code in 200..499 } }.getOrDefault(false)
             if (reachable) return@withContext base
         }
