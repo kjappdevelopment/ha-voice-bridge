@@ -303,12 +303,19 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                 transcriptRun.awaitRunStart()
                 utterance.forEach(transcriptRun::sendAudio)
                 transcriptRun.finishAudio()
-                transcriptRun.awaitCompletion(timeoutSeconds = 40)
-                transcriptRun.transcript().trim()
+                runCatching {
+                    transcriptRun.awaitCompletion(timeoutSeconds = 40)
+                    transcriptRun.transcript().trim()
+                }.onFailure { Log.w(TAG, "Follow-up STT returned no transcript; keeping the listening window open", it) }
+                    .getOrDefault("")
             } finally { transcriptRun.close() }
 
             if (transcript.isBlank()) continue
             Log.i(TAG, "Follow-up transcribed; chars=${transcript.length}, directed=${soundsDirectedAtAssistant(transcript, context)}")
+            if (isStopListeningRequest(transcript)) {
+                Log.i(TAG, "User asked to stop listening; ending the assistant session")
+                break
+            }
             if (!soundsDirectedAtAssistant(transcript, context)) continue
 
             val responseRun = openResponseRun(client, baseUrl, token, transcript, conversationId, deviceId) { Log.i(TAG, it) }
@@ -385,6 +392,11 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         if (Regex("^(what's|what is|how's|how is|tell me|give me).*(weather|forecast|temperature|time|date|news|sunrise|sunset)").containsMatchIn(text)) return true
         return false
     }
+
+    private fun isStopListeningRequest(utterance: String): Boolean = Regex(
+        "^(?:(?:you can|please|jarvis)\\s+)?(?:stop listening|end (?:the )?(?:session|conversation)|cancel(?: listening)?|that's all|thats all)(?: now)?$",
+        RegexOption.IGNORE_CASE,
+    ).matches(utterance.trim().replace(Regex("[.!?]+$"), "").trim())
 
     private fun tabletDeviceName(): String = runCatching {
         Settings.Global.getString(contentResolver, "device_name")

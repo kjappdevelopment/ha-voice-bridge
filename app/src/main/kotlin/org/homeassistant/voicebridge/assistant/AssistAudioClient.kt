@@ -14,6 +14,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import org.homeassistant.voicebridge.auth.CredentialStore
 import org.homeassistant.voicebridge.network.requireSafeHomeAssistantUrl
 import java.io.File
 import java.util.ArrayDeque
@@ -203,7 +204,10 @@ class AssistAudioClient(private val context: Context) {
                         deviceId?.let { command.put("device_id", it) }
                         webSocket.send(command.toString())
                     }
-                    "auth_invalid" -> fail("Home Assistant rejected this sign-in")
+                    "auth_invalid" -> {
+                        CredentialStore(context).invalidateAccessToken()
+                        fail("Home Assistant rejected this sign-in; the access token will refresh before retry")
+                    }
                     "result" -> if (!msg.optBoolean("success", true)) {
                         val error = msg.optJSONObject("error")
                         fail(error?.optString("message") ?: "Home Assistant rejected the Assist request")

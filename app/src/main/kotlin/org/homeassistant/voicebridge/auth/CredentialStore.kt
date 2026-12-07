@@ -51,6 +51,7 @@ class CredentialStore(context: Context) {
         prefs.edit().putString("access_token", accessToken)
             .putLong("expires_at", System.currentTimeMillis() / 1000 + expiresInSeconds).apply()
     }
+    fun invalidateAccessToken() { prefs.edit().putLong("expires_at", 0L).apply() }
     fun clear() { prefs.edit().clear().apply() }
     fun isSignedIn(): Boolean = hasRefreshToken()
 }

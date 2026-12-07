@@ -2,6 +2,9 @@ package org.homeassistant.voicebridge.assistant
 
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 
 /** Creates a minimal voice-first session when Android invokes the selected assistant. */
 class BridgeVoiceInteractionSessionService : VoiceInteractionSessionService() {
@@ -13,6 +16,7 @@ class BridgeVoiceInteractionSessionService : VoiceInteractionSessionService() {
     companion object {
         @Volatile private var activeSession: BridgeVoiceInteractionSession? = null
         @Volatile private var pendingState: String = BridgeVoiceInteractionSession.STATE_LISTENING
+        private val mainHandler = Handler(Looper.getMainLooper())
 
         fun updateIndicator(state: String) {
             pendingState = state
@@ -20,8 +24,14 @@ class BridgeVoiceInteractionSessionService : VoiceInteractionSessionService() {
         }
 
         fun hideIndicator() {
-            activeSession?.hide()
-            activeSession = null
+            mainHandler.post {
+                Log.i(TAG, "Hiding assistant chrome")
+                activeSession?.hide()
+                activeSession = null
+                pendingState = BridgeVoiceInteractionSession.STATE_LISTENING
+            }
         }
+
+        private const val TAG = "VoiceBridgeSession"
     }
 }

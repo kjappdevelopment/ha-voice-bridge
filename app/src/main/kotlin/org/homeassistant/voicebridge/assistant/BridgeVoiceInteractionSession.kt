@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.ColorDrawable
 import android.service.voice.VoiceInteractionSession
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 
@@ -42,6 +43,7 @@ class BridgeVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     }
 
     override fun onHide() {
+        Log.i(TAG, "Assistant chrome hidden")
         indicator?.stopPulse()
         super.onHide()
     }
@@ -51,6 +53,7 @@ class BridgeVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     }
 
     companion object {
+        private const val TAG = "VoiceBridgeSession"
         const val STATE_KEY = "voice_bridge_state"
         const val STATE_LISTENING = "listening"
         const val STATE_THINKING = "thinking"
