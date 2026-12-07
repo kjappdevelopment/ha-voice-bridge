@@ -157,7 +157,7 @@ class MainActivity : ComponentActivity() {
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = ::requestMicrophone) { Text("Enable microphone") }
-                            OutlinedButton(onClick = ::requestAssistantRole) { Text("Set as tablet assistant") }
+                            OutlinedButton(onClick = ::requestAssistantRole) { Text("Choose tablet assistant") }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = ::beginOAuth, enabled = profile != null) { Text(if (credentials.isSignedIn()) "Sign in again" else "Sign in to Home Assistant") }
@@ -217,16 +217,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestAssistantRole() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val roleManager = getSystemService(Context.ROLE_SERVICE) as RoleManager
-            if (roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && !roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
-                startActivity(roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
-            } else {
-                status = "Voice Bridge is already selected as the tablet assistant"
-            }
-        } else {
-            startActivity(Intent("android.settings.VOICE_INPUT_SETTINGS"))
+        if (assistantSelected) {
+            status = "Voice Bridge is already selected as the tablet assistant"
+            return
         }
+        startActivity(Intent("android.settings.MANAGE_DEFAULT_APPS_SETTINGS"))
     }
 
     private fun startConversation() {
