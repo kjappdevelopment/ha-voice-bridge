@@ -121,12 +121,12 @@ class AssistAudioClient(private val context: Context) {
             stream.transcript().trim() to stream.conversationId()
         } finally { stream.close() }
         check(transcript.isNotBlank()) { "No speech was recognized" }
-        val safeRoomLightResponse = runCatching {
-            AreaScopedLightControl().executeIfSimpleRoomLightCommand(baseUrl, accessToken, deviceId, transcript)
-        }.onFailure { Log.e(TAG, "Could not safely resolve room lights", it) }
-            .getOrElse { "I couldn't safely verify this device's room, so I didn't change any lights." }
-        val responseRun = if (safeRoomLightResponse != null) {
-            runTts(baseUrl, accessToken, safeRoomLightResponse, conversationId, deviceId, onStatus)
+        val safeScopedResponse = runCatching {
+            AreaScopedSmartHomeCommand().executeIfSimpleCommand(baseUrl, accessToken, deviceId, transcript)
+        }.onFailure { Log.e(TAG, "Could not safely resolve the requested room device", it) }
+            .getOrElse { "I couldn't safely verify this device's room, so I didn't change anything." }
+        val responseRun = if (safeScopedResponse != null) {
+            runTts(baseUrl, accessToken, safeScopedResponse, conversationId, deviceId, onStatus)
         } else runText(baseUrl, accessToken, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
         try { responseRun.awaitCompletion() } finally { responseRun.close() }
     }

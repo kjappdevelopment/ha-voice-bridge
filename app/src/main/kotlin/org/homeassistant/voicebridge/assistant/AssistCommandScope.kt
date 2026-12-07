@@ -1,6 +1,6 @@
 package org.homeassistant.voicebridge.assistant
 
-/** Small safety shim: keep a named entity type from expanding into unrelated HA domains. */
+/** Safety instructions for smart-home requests that are handled by the HA conversation agent. */
 object AssistCommandScope {
     fun stripWakeWord(transcript: String): String = transcript
         .replaceFirst(Regex("(?i)^\\s*(?:hey\\s+)?jarvis\\b[,:;.!?\\s-]*"), "")
@@ -15,13 +15,19 @@ object AssistCommandScope {
         if (Regex("\\b(lights?|lamps?)\\b").containsMatchIn(text)) domains += "light"
         if (Regex("\\b(fans?)\\b").containsMatchIn(text) && !Regex("\\b(?:ceiling )?fan light\\b").containsMatchIn(text)) domains += "fan"
         if (Regex("\\b(switch(?:es)?|outlets?|plugs?)\\b").containsMatchIn(text)) domains += "switch"
-        if (Regex("\\b(tv|television|media player|speaker)s?\\b").containsMatchIn(text)) domains += "media_player"
+        if (Regex("\\b(tv|tvs|television|televisions|media players?|speakers?)\\b").containsMatchIn(text)) domains += "media_player"
         if (Regex("\\b(vacuum|roomba)\\b").containsMatchIn(text)) domains += "vacuum"
         if (Regex("\\b(locks?|deadbolts?)\\b").containsMatchIn(text)) domains += "lock"
         if (Regex("\\b(garage door|blinds?|curtains?|covers?)\\b").containsMatchIn(text)) domains += "cover"
         if (Regex("\\b(thermostat|climate|hvac)\\b").containsMatchIn(text)) domains += "climate"
+        if (Regex("\\b(humidifiers?|water heaters?|sirens?|valves?)\\b").containsMatchIn(text)) {
+            if (Regex("\\bhumidifiers?\\b").containsMatchIn(text)) domains += "humidifier"
+            if (Regex("\\bwater heaters?\\b").containsMatchIn(text)) domains += "water_heater"
+            if (Regex("\\bsirens?\\b").containsMatchIn(text)) domains += "siren"
+            if (Regex("\\bvalves?\\b").containsMatchIn(text)) domains += "valve"
+        }
         if (domains.isEmpty() || Regex("\\b(everything|everything else|all devices|the whole room)\\b").containsMatchIn(text)) return utterance
         val names = domains.joinToString(", ") { "`$it`" }
-        return "$utterance\n[Scope this request to $names entities only. Do not operate any other entity or device type unless the user explicitly named it.]"
+        return "$utterance\n[Home control safety: perform only the requested action on $names entities. If the user gives no location, use only the area assigned to the device that started this Assist run. Never widen an unqualified room command to the whole home or another area. If no matching entity exists in that area, ask for clarification without changing anything. After a successful action, respond exactly: Done.]"
     }
 }

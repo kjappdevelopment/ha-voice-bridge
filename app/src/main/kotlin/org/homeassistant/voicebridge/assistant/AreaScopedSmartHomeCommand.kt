@@ -1,0 +1,200 @@
+package org.homeassistant.voicebridge.assistant
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.homeassistant.voicebridge.network.requireSafeHomeAssistantUrl
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/** Handles short, unqualified controls against only the originating HA device's area. */
+class AreaScopedSmartHomeCommand {
+    private val http = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+
+    fun executeIfSimpleCommand(
+        baseUrl: String,
+        accessToken: String,
+        deviceId: String?,
+        utterance: String,
+    ): String? {
+        val command = parseCommand(utterance) ?: return null
+        val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl).trimEnd('/')
+        val device = deviceId?.takeIf { it.isNotBlank() }
+            ?: return "I couldn't determine this device's Home Assistant room. Which room or device did you mean?"
+        val area = resolveArea(safeBaseUrl, accessToken, device)
+            ?: return "This device has no Home Assistant room assigned. Which room or device did you mean?"
+        val matches = area.entities.filter(command.target::matches)
+        if (matches.isEmpty()) {
+            return "I couldn't find a ${command.target.label} in ${area.name}. Which device did you mean?"
+        }
+
+        val service = command.service ?: return when (command.target) {
+            TargetType.LOCK -> "For a lock, should I lock it or unlock it?"
+            TargetType.COVER, TargetType.VALVE -> "Should I open it or close it?"
+            TargetType.CLIMATE -> "For the thermostat, what temperature or mode should I set?"
+            else -> "What action should I take on the ${command.target.label}?"
+        }
+
+        val serviceData = if (service == "set_hvac_mode") JSONObject().put("hvac_mode", "off") else JSONObject()
+        callService(safeBaseUrl, accessToken, command.target.domain, service, matches.map { it.entityId }, serviceData)
+        return "Done."
+    }
+
+    private fun resolveArea(baseUrl: String, token: String, deviceId: String): ResolvedArea? {
+        val template = """{% set device = ${JSONObject.quote(deviceId)} %}{% set area = area_id(device) %}{% set ns = namespace(entities=[]) %}{% for entity in area_entities(area) %}{% set ns.entities = ns.entities + [{"entity_id": entity, "name": state_attr(entity, "friendly_name") or entity, "device_class": state_attr(entity, "device_class") or "", "device_id": device_id(entity) or ""}] %}{% endfor %}{{ {"area_id": area, "area_name": area_name(device), "entities": ns.entities} | to_json }}"""
+        val rendered = post(baseUrl, token, "/api/template", JSONObject().put("template", template))
+        val json = runCatching { JSONObject(rendered) }.getOrNull() ?: return null
+        val areaId = json.nullableString("area_id") ?: return null
+        val areaName = json.nullableString("area_name") ?: areaId
+        val entitiesJson = json.optJSONArray("entities") ?: JSONArray()
+        val entities = (0 until entitiesJson.length()).mapNotNull { index ->
+            val entity = entitiesJson.optJSONObject(index) ?: return@mapNotNull null
+            val entityId = entity.nullableString("entity_id") ?: return@mapNotNull null
+            Entity(
+                entityId = entityId,
+                name = entity.nullableString("name") ?: entityId,
+                deviceClass = entity.nullableString("device_class").orEmpty(),
+                deviceId = entity.nullableString("device_id") ?: entityId,
+            )
+        }
+        return ResolvedArea(areaId, areaName, entities)
+    }
+
+    private fun callService(
+        baseUrl: String,
+        token: String,
+        domain: String,
+        service: String,
+        entityIds: List<String>,
+        serviceData: JSONObject = JSONObject(),
+    ) {
+        check(entityIds.isNotEmpty()) { "Refusing a Home Assistant service call with no explicit entities" }
+        post(
+            baseUrl,
+            token,
+            "/api/services/$domain/$service",
+            JSONObject(serviceData.toString()).put("entity_id", JSONArray(entityIds)),
+        )
+    }
+
+    private fun post(baseUrl: String, token: String, path: String, payload: JSONObject): String {
+        val request = Request.Builder()
+            .url(baseUrl.trimEnd('/') + path)
+            .header("Authorization", "Bearer $token")
+            .header("Content-Type", JSON_MEDIA_TYPE.toString())
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return http.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            check(response.isSuccessful) { "Home Assistant request failed (${response.code})" }
+            body
+        }
+    }
+
+    private fun parseCommand(utterance: String): ParsedCommand? {
+        val text = utterance.trim().replace(Regex("[.!?]+$"), "").trim()
+        val forms = listOf(
+            Regex("^(?:please\\s+)?(?:turn|switch|power)\\s+(on|off)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to true,
+            Regex("^(?:please\\s+)?(?:turn|switch|power)\\s+(?:the\\s+)?(.+?)\\s+(on|off)(?:\\s+please)?$", RegexOption.IGNORE_CASE) to false,
+        )
+        for ((regex, verbFirst) in forms) {
+            val match = regex.matchEntire(text) ?: continue
+            val action = if (verbFirst) match.groupValues[1].lowercase() else match.groupValues[2].lowercase()
+            val noun = if (verbFirst) match.groupValues[2] else match.groupValues[1]
+            val target = TargetType.fromPhrase(noun) ?: continue
+            val service = target.toggleService(action)
+            return ParsedCommand(target, service)
+        }
+
+        val special = Regex("^(?:please\\s+)?(lock|unlock|open|close|start|stop|pause)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE)
+            .matchEntire(text) ?: return null
+        val action = special.groupValues[1].lowercase()
+        val noun = special.groupValues[2]
+        val target = when {
+            noun.trim().equals("door", true) && action in setOf("lock", "unlock") -> TargetType.LOCK
+            noun.trim().equals("door", true) && action in setOf("open", "close") -> TargetType.COVER
+            else -> TargetType.fromPhrase(noun)
+        } ?: return null
+        val service = when (action) {
+            "lock" -> if (target == TargetType.LOCK) "lock" else return null
+            "unlock" -> if (target == TargetType.LOCK) "unlock" else return null
+            "open" -> when (target) {
+                TargetType.COVER -> "open_cover"
+                TargetType.VALVE -> "open_valve"
+                else -> return null
+            }
+            "close" -> when (target) {
+                TargetType.COVER -> "close_cover"
+                TargetType.VALVE -> "close_valve"
+                else -> return null
+            }
+            "start" -> if (target == TargetType.VACUUM) "start" else return null
+            "stop" -> if (target == TargetType.VACUUM) "stop" else return null
+            "pause" -> if (target == TargetType.VACUUM) "pause" else return null
+            else -> return null
+        }
+        return ParsedCommand(target, service)
+    }
+
+    private data class ResolvedArea(val id: String, val name: String, val entities: List<Entity>)
+    private data class Entity(val entityId: String, val name: String, val deviceClass: String, val deviceId: String) {
+        val domain: String get() = entityId.substringBefore('.')
+    }
+    private data class ParsedCommand(val target: TargetType, val service: String?)
+
+    private enum class TargetType(
+        val label: String,
+        val domain: String,
+        val phrases: Set<String>,
+        val matcher: (Entity) -> Boolean,
+    ) {
+        LIGHT("light", "light", setOf("light", "lights", "lamp", "lamps"), { it.domain == "light" }),
+        FAN("fan", "fan", setOf("fan", "fans"), { it.domain == "fan" }),
+        SWITCH("switch", "switch", setOf("switch", "switches", "outlet", "outlets", "plug", "plugs"), { it.domain == "switch" }),
+        TV("TV", "media_player", setOf("tv", "tvs", "television", "televisions"), {
+            it.domain == "media_player" && (it.deviceClass.equals("tv", true) || Regex("\\b(tv|television)\\b", RegexOption.IGNORE_CASE).containsMatchIn(it.name))
+        }),
+        SPEAKER("speaker", "media_player", setOf("speaker", "speakers"), {
+            it.domain == "media_player" && (it.deviceClass.equals("speaker", true) || Regex("\\b(speaker|soundbar)\\b", RegexOption.IGNORE_CASE).containsMatchIn(it.name))
+        }),
+        MEDIA_PLAYER("media player", "media_player", setOf("media player", "media players"), { it.domain == "media_player" }),
+        LOCK("lock", "lock", setOf("lock", "locks", "door", "doors", "front door", "front doors", "door lock", "door locks"), { it.domain == "lock" }),
+        COVER("cover", "cover", setOf("cover", "covers", "blind", "blinds", "curtain", "curtains", "garage door", "garage doors"), { it.domain == "cover" }),
+        VALVE("valve", "valve", setOf("valve", "valves"), { it.domain == "valve" }),
+        VACUUM("vacuum", "vacuum", setOf("vacuum", "roomba"), { it.domain == "vacuum" }),
+        CLIMATE("thermostat", "climate", setOf("thermostat", "thermostats", "climate", "hvac", "heater", "heaters"), { it.domain == "climate" }),
+        HUMIDIFIER("humidifier", "humidifier", setOf("humidifier", "humidifiers"), { it.domain == "humidifier" }),
+        WATER_HEATER("water heater", "water_heater", setOf("water heater", "water heaters"), { it.domain == "water_heater" }),
+        SIREN("siren", "siren", setOf("siren", "sirens", "alarm siren", "alarm sirens"), { it.domain == "siren" }),
+
+        ;
+
+        fun matches(entity: Entity): Boolean = matcher(entity)
+
+        fun toggleService(action: String): String? = when (this) {
+            LIGHT, FAN, SWITCH, TV, SPEAKER, MEDIA_PLAYER, HUMIDIFIER, WATER_HEATER, SIREN -> if (action == "on") "turn_on" else "turn_off"
+            VACUUM -> if (action == "on") "start" else "stop"
+            CLIMATE -> if (action == "off") "set_hvac_mode" else null
+            LOCK, COVER, VALVE -> null
+        }
+
+        companion object {
+            fun fromPhrase(value: String): TargetType? {
+                val phrase = value.trim().lowercase().replace(Regex("\\s+"), " ")
+                return entries.firstOrNull { phrase in it.phrases }
+                    ?: entries.firstOrNull { target -> target.phrases.any { phrase.endsWith(" $it") } }
+            }
+        }
+    }
+
+    private fun JSONObject.nullableString(key: String): String? = when (val value = opt(key)) {
+        null, JSONObject.NULL -> null
+        else -> value.toString().takeIf { it.isNotBlank() && it != "None" && it != "null" }
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}

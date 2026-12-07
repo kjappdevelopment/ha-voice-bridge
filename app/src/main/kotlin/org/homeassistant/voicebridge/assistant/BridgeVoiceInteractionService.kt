@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Android's selected-assistant entry point and local-only microWakeWord monitor. */
 class BridgeVoiceInteractionService : VoiceInteractionService() {
     private val running = AtomicBoolean(false)
-    private val roomLightControl = AreaScopedLightControl()
+    private val areaScopedCommand = AreaScopedSmartHomeCommand()
     private var monitorThread: Thread? = null
     private lateinit var profileStore: ConnectionProfileStore
     private lateinit var credentials: CredentialStore
@@ -333,12 +333,12 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         onStatus: (String) -> Unit,
     ): AssistAudioClient.StreamingRun {
         val roomLightResponse = runCatching {
-            roomLightControl.executeIfSimpleRoomLightCommand(baseUrl, token, deviceId, transcript)
-        }.onFailure { Log.e(TAG, "Could not safely resolve room lights; refusing the broad Assist action", it) }
-            .getOrElse { "I couldn't safely verify this device's room, so I didn't change any lights." }
+            areaScopedCommand.executeIfSimpleCommand(baseUrl, token, deviceId, transcript)
+        }.onFailure { Log.e(TAG, "Could not safely resolve the requested device in this area; refusing the broad Assist action", it) }
+            .getOrElse { "I couldn't safely verify this device's room, so I didn't change anything." }
 
         return if (roomLightResponse != null) {
-            Log.i(TAG, "Handled simple light command using only the current Home Assistant device area")
+            Log.i(TAG, "Handled simple smart-home command using only the current Home Assistant device area")
             client.runTts(baseUrl, token, roomLightResponse, conversationId, deviceId, onStatus)
         } else {
             client.runText(baseUrl, token, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
