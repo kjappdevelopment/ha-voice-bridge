@@ -43,7 +43,8 @@ class AssistAudioClient(private val context: Context) {
         conversationId: String?,
         deviceId: String?,
         onStatus: (String) -> Unit = {},
-    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "stt", "stt", null, null, conversationId, deviceId)
+        wakeWordPhrase: String? = null,
+    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "stt", "stt", wakeWordPhrase, null, conversationId, deviceId)
 
     fun openText(
         baseUrl: String,
@@ -93,13 +94,17 @@ class AssistAudioClient(private val context: Context) {
 
     /** Push-to-talk wrapper; the always-on monitor uses [open] and sends audio live from its existing recorder. */
     suspend fun run(baseUrl: String, accessToken: String, onStatus: (String) -> Unit, deviceId: String? = null): String = withContext(Dispatchers.IO) {
-        val stream = open(baseUrl, accessToken, onStatus, deviceId = deviceId)
-        try {
+        val stream = openTranscription(baseUrl, accessToken, conversationId = null, deviceId = deviceId, onStatus = onStatus)
+        val (transcript, conversationId) = try {
             stream.awaitRunStart()
             captureToStream(stream, onStatus)
             stream.finishAudio()
             stream.awaitCompletion()
+            stream.transcript().trim() to stream.conversationId()
         } finally { stream.close() }
+        check(transcript.isNotBlank()) { "No speech was recognized" }
+        val responseRun = runText(baseUrl, accessToken, AssistCommandScope.constrain(transcript), conversationId, deviceId, onStatus)
+        try { responseRun.awaitCompletion() } finally { responseRun.close() }
     }
 
     private fun captureToStream(stream: StreamingRun, onStatus: (String) -> Unit) {
@@ -115,7 +120,8 @@ class AssistAudioClient(private val context: Context) {
             var totalSamples = 0
             while (totalSamples < SAMPLE_RATE * 15 && (System.nanoTime() - started) < TimeUnit.SECONDS.toNanos(16)) {
                 val count = recorder.read(chunk, 0, chunk.size)
-                if (count <= 0) continue
+                if (count < 0) error("AudioRecord read failed ($count)")
+                if (count == 0) continue
                 var peak = 0
                 for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
                 if (peak > SPEECH_PEAK_THRESHOLD) { spoken = true; quietMs = 0; onStatus("Hearing you…") }
@@ -215,6 +221,7 @@ class AssistAudioClient(private val context: Context) {
                     onStatus("Listening…")
                 }
                 "stt-vad-start" -> onStatus("Hearing you…")
+                "intent-start" -> onStatus("Thinking…")
                 "stt-end" -> data.optJSONObject("stt_output")?.optString("text")?.let {
                     transcriptionText = it
                     Log.i(TAG, "Assist STT ended; transcriptChars=${it.length}")
@@ -225,6 +232,7 @@ class AssistAudioClient(private val context: Context) {
                     if (!speech.isNullOrBlank()) responseText = speech
                 }
                 "tts-end" -> playResponse(data.optJSONObject("tts_output"))
+                "tts-start" -> onStatus("Speaking…")
                 "error" -> {
                     errorMessage = data.optString("message", "Assist pipeline error")
                     Log.w(TAG, "Assist pipeline error: $errorMessage")
@@ -347,6 +355,6 @@ class AssistAudioClient(private val context: Context) {
         const val SAMPLE_RATE = 16000
         private const val MAX_PACKET_SAMPLES = 3200
         private const val END_SILENCE_MS = 420
-        private const val SPEECH_PEAK_THRESHOLD = 650
+        private const val SPEECH_PEAK_THRESHOLD = 300
     }
 }
