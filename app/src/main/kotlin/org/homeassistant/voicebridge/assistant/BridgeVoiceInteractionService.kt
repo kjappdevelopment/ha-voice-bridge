@@ -162,10 +162,10 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         return null
     }
 
-    /** Keep a short local pre-roll, then end the utterance after 420 ms of silence. */
+    /** Wait for command speech after the wake phrase, then end after 420 ms of silence. */
     private fun captureCommand(recorder: AudioRecord, stream: AssistAudioClient.StreamingRun) {
         val chunk = ShortArray(CHUNK_SAMPLES)
-        var speech = true // The wake phrase itself is speech; silence counting starts after detection.
+        var speechDetected = false
         var quietMs = 0
         var elapsedMs = 0
         while (running.get() && elapsedMs < 12_000) {
@@ -173,13 +173,18 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             if (count <= 0) continue
             var peak = 0
             for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
-            if (peak > SPEECH_PEAK_THRESHOLD) { speech = true; quietMs = 0 }
-            else if (speech) quietMs += count * 1000 / SAMPLE_RATE
+            if (peak > SPEECH_PEAK_THRESHOLD) { speechDetected = true; quietMs = 0 }
+            else if (speechDetected) quietMs += count * 1000 / SAMPLE_RATE
             stream.sendAudio(chunk.copyOf(count))
             val duration = count * 1000 / SAMPLE_RATE
             elapsedMs += duration
-            if (speech && elapsedMs >= MIN_AFTER_WAKE_MS && quietMs >= END_SILENCE_MS) break
+            if (speechDetected && quietMs >= END_SILENCE_MS) break
+            if (!speechDetected && elapsedMs >= COMMAND_START_TIMEOUT_MS) {
+                Log.i(TAG, "No command speech detected after wake word")
+                break
+            }
         }
+        Log.i(TAG, "Command capture ended after ${elapsedMs} ms; commandSpeechDetected=$speechDetected")
     }
 
     companion object {
@@ -191,6 +196,6 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val PREROLL_SAMPLES = SAMPLE_RATE * 8 / 10
         private const val SPEECH_PEAK_THRESHOLD = 650
         private const val END_SILENCE_MS = 420
-        private const val MIN_AFTER_WAKE_MS = 900
+        private const val COMMAND_START_TIMEOUT_MS = 5000
     }
 }
