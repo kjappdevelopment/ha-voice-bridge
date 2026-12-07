@@ -134,6 +134,9 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                     }
                 }
             }
+        } catch (e: UnsatisfiedLinkError) {
+            running.set(false)
+            Log.e(TAG, "Wake-word native library could not be loaded", e)
         } catch (e: Exception) {
             Log.e(TAG, "Wake-word monitor stopped", e)
         } finally {
