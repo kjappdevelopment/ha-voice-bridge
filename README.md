@@ -34,7 +34,7 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 4. Grant microphone permission and select Voice Bridge as the Android assistant to enable local “Hey Jarvis” detection. Say the wake phrase followed immediately by a command. PCM is streamed to Assist as you speak and the stream closes after 420 ms of silence.
 5. If Voice Bridge is not selected as the Android assistant, use the app's “Talk to Home Assistant” button for manual operation.
 
-For remote access, configure an HTTPS external URL. Plain HTTP is accepted only for local hostnames and private IP addresses; public hosts require HTTPS so credentials are not sent in cleartext. To choose URLs by Wi-Fi network, enter the home SSID and grant location permission when prompted. If permission is declined, the app probes the configured URL candidates for reachability.
+For remote access, configure an HTTPS external URL. Plain HTTP is accepted only for local hostnames and private IP addresses; public hosts require HTTPS so credentials are not sent in cleartext. To choose URLs by Wi-Fi network, enter the home SSID and grant nearby Wi-Fi access when prompted (Android 13+; older versions use location permission). If permission is declined, the app probes the configured URL candidates for reachability.
 
 ## Architecture
 

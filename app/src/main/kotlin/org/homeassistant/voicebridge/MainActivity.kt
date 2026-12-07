@@ -62,14 +62,14 @@ class MainActivity : ComponentActivity() {
     private var conversation by mutableStateOf("")
     private var talking by mutableStateOf(false)
     private var assistantSelected by mutableStateOf(false)
-    private var locationAllowed by mutableStateOf(false)
+    private var wifiRoutingAllowed by mutableStateOf(false)
     private var discoveryJob: Job? = null
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         status = if (granted) "Microphone is ready" else "Microphone permission is needed for voice input"
         if (granted) sendBroadcast(Intent(BridgeVoiceInteractionService.ACTION_CONFIGURATION_CHANGED).setPackage(packageName))
     }
-    private val locationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        locationAllowed = granted
+    private val wifiPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        wifiRoutingAllowed = granted
         status = if (granted) "Wi-Fi based server routing is enabled" else "Wi-Fi routing will use URL reachability instead"
     }
 
@@ -134,9 +134,9 @@ class MainActivity : ComponentActivity() {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                if (wifiInput.split(',').any { it.isNotBlank() } && !locationAllowed) {
-                                    OutlinedButton(onClick = { locationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION) }) {
-                                        Text("Allow location for Wi-Fi routing")
+                                if (wifiInput.split(',').any { it.isNotBlank() } && !wifiRoutingAllowed) {
+                                    OutlinedButton(onClick = { wifiPermission.launch(wifiPermissionName()) }) {
+                                        Text("Allow nearby Wi-Fi access for routing")
                                     }
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -258,11 +258,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        locationAllowed = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        wifiRoutingAllowed = ContextCompat.checkSelfPermission(this, wifiPermissionName()) == PackageManager.PERMISSION_GRANTED
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roles = getSystemService(Context.ROLE_SERVICE) as RoleManager
             assistantSelected = roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && roles.isRoleHeld(RoleManager.ROLE_ASSISTANT)
         }
         if (::credentials.isInitialized && credentials.isSignedIn()) status = "Signed in to Home Assistant"
+    }
+
+    private fun wifiPermissionName(): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.NEARBY_WIFI_DEVICES
+    } else {
+        Manifest.permission.ACCESS_FINE_LOCATION
     }
 }
