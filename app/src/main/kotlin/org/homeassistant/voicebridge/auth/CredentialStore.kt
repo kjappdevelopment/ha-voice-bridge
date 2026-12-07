@@ -16,5 +16,20 @@ class CredentialStore(context: Context) {
         )
     }
     fun getAccessToken(): String = prefs.getString("access_token", "").orEmpty()
-    fun setAccessToken(token: String) { prefs.edit().putString("access_token", token).apply() }
+    fun getRefreshToken(): String = prefs.getString("refresh_token", "").orEmpty()
+    fun getExpiresAt(): Long = prefs.getLong("expires_at", 0L)
+    fun hasRefreshToken(): Boolean = getRefreshToken().isNotBlank()
+    fun saveTokens(accessToken: String, refreshToken: String, expiresInSeconds: Long) {
+        prefs.edit()
+            .putString("access_token", accessToken)
+            .putString("refresh_token", refreshToken)
+            .putLong("expires_at", System.currentTimeMillis() / 1000 + expiresInSeconds)
+            .apply()
+    }
+    fun saveRefreshedAccessToken(accessToken: String, expiresInSeconds: Long) {
+        prefs.edit().putString("access_token", accessToken)
+            .putLong("expires_at", System.currentTimeMillis() / 1000 + expiresInSeconds).apply()
+    }
+    fun clear() { prefs.edit().clear().apply() }
+    fun isSignedIn(): Boolean = hasRefreshToken()
 }

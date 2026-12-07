@@ -22,16 +22,18 @@ import java.io.File
 class AssistAudioClient(private val context: Context) {
     private val http = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
 
-    suspend fun run(baseUrl: String, accessToken: String, onStatus: (String) -> Unit): String = withContext(Dispatchers.IO) {
+    suspend fun run(baseUrl: String, accessToken: String, onStatus: (String) -> Unit, capturedAudio: ShortArray? = null): String = withContext(Dispatchers.IO) {
         require(accessToken.isNotBlank()) { "Sign in to Home Assistant first" }
         val wsUrl = baseUrl.replaceFirst("^http".toRegex(), "ws") + "/api/websocket"
         val finished = CountDownLatch(1)
+        val playbackFinished = CountDownLatch(1)
         val ids = AtomicInteger(1)
         var ws: WebSocket? = null
         var handlerId = -1
         var result = ""
         var errorMessage: String? = null
         var player: MediaPlayer? = null
+        var ttsPlaybackRequested = false
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
@@ -49,7 +51,7 @@ class AssistAudioClient(private val context: Context) {
                                 handlerId = data.optJSONObject("runner_data")?.optInt("stt_binary_handler_id", -1) ?: -1
                                 onStatus("Listening…")
                                 if (handlerId >= 0) {
-                                    val audio = recordUntilSilence(onStatus)
+                                    val audio = capturedAudio ?: recordUntilSilence(onStatus)
                                     val packets = audio.asList().chunked(3200)
                                     packets.forEach { packet ->
                                         val bytes = ByteArray(packet.size * 2)
@@ -69,6 +71,7 @@ class AssistAudioClient(private val context: Context) {
                                 val tts = data.optJSONObject("tts_output") ?: return
                                 val path = tts.optString("url")
                                 if (path.isNotBlank()) {
+                                    ttsPlaybackRequested = true
                                     val audioUrl = if (path.startsWith("http")) path else baseUrl.trimEnd('/') + "/" + path.trimStart('/')
                                     runCatching {
                                         val request = Request.Builder().url(audioUrl).header("Authorization", "Bearer $accessToken").build()
@@ -81,11 +84,11 @@ class AssistAudioClient(private val context: Context) {
                                         player = MediaPlayer().apply {
                                             setDataSource(file.absolutePath)
                                             setOnPreparedListener { it.start() }
-                                            setOnCompletionListener { it.release(); file.delete() }
-                                            setOnErrorListener { mp, _, _ -> mp.release(); file.delete(); true }
+                                            setOnCompletionListener { it.release(); file.delete(); playbackFinished.countDown() }
+                                            setOnErrorListener { mp, _, _ -> mp.release(); file.delete(); playbackFinished.countDown(); true }
                                             prepareAsync()
                                         }
-                                    }.onFailure { onStatus("Response ready (audio playback failed)") }
+                                    }.onFailure { playbackFinished.countDown(); onStatus("Response ready (audio playback failed)") }
                                 }
                             }
                             "error" -> errorMessage = data.optString("message", "Assist pipeline error")
@@ -101,6 +104,7 @@ class AssistAudioClient(private val context: Context) {
         val request = Request.Builder().url(wsUrl).build()
         ws = http.newWebSocket(request, listener)
         if (!finished.await(90, TimeUnit.SECONDS)) { ws?.cancel(); errorMessage = "Assist timed out" }
+        if (errorMessage == null && ttsPlaybackRequested) playbackFinished.await(45, TimeUnit.SECONDS)
         if (errorMessage != null) player?.release()
         errorMessage?.let { throw IllegalStateException(it) }
         result.ifBlank { "Done" }

@@ -14,7 +14,9 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        buildConfigField("String", "OAUTH_CLIENT_ID_URL", "\"${providers.gradleProperty("haClientIdUrl").orNull.orEmpty()}\"")
+        val clientIdUrl = providers.gradleProperty("haClientIdUrl")
+            .orElse("https://kjappdevelopment.github.io/ha-voice-bridge/oauth/").get()
+        buildConfigField("String", "OAUTH_CLIENT_ID_URL", "\"$clientIdUrl\"")
     }
 
     buildFeatures {

@@ -30,7 +30,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -38,12 +37,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.homeassistant.voicebridge.network.ConnectionProfile
 import org.homeassistant.voicebridge.network.ConnectionProfileStore
 import org.homeassistant.voicebridge.network.HomeAssistantDiscovery
 import org.homeassistant.voicebridge.network.normalizeBaseUrl
 import org.homeassistant.voicebridge.auth.CredentialStore
+import org.homeassistant.voicebridge.auth.HomeAssistantOAuth
 import org.homeassistant.voicebridge.assistant.AssistAudioClient
+import org.homeassistant.voicebridge.assistant.BridgeVoiceInteractionService
 
 /** Configuration screen and explicit push-to-talk entry point. */
 class MainActivity : ComponentActivity() {
@@ -56,12 +59,12 @@ class MainActivity : ComponentActivity() {
     private var internalInput by mutableStateOf("")
     private var externalInput by mutableStateOf("")
     private var wifiInput by mutableStateOf("")
-    private var tokenInput by mutableStateOf("")
     private var conversation by mutableStateOf("")
     private var talking by mutableStateOf(false)
     private var discoveryJob: Job? = null
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         status = if (granted) "Microphone is ready" else "Microphone permission is needed for voice input"
+        if (granted) sendBroadcast(Intent(BridgeVoiceInteractionService.ACTION_CONFIGURATION_CHANGED).setPackage(packageName))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,7 +72,6 @@ class MainActivity : ComponentActivity() {
         store = ConnectionProfileStore(applicationContext)
         credentials = CredentialStore(applicationContext)
         profile = store.load()
-        tokenInput = credentials.getAccessToken()
         profile?.let {
             urlInput = it.primaryUrl
             internalInput = it.internalUrl
@@ -126,15 +128,6 @@ class MainActivity : ComponentActivity() {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                OutlinedTextField(
-                                    value = tokenInput,
-                                    onValueChange = { tokenInput = it },
-                                    label = { Text("Home Assistant access token") },
-                                    placeholder = { Text("Paste a long-lived access token") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Button(onClick = ::saveProfile) { Text("Save server") }
                                     OutlinedButton(onClick = ::startDiscovery) { Text("Discover") }
@@ -152,6 +145,10 @@ class MainActivity : ComponentActivity() {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = ::requestMicrophone) { Text("Enable microphone") }
                             OutlinedButton(onClick = ::requestAssistantRole) { Text("Set as tablet assistant") }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = ::beginOAuth, enabled = profile != null) { Text(if (credentials.isSignedIn()) "Sign in again" else "Sign in to Home Assistant") }
+                            if (credentials.isSignedIn()) OutlinedButton(onClick = { credentials.clear(); status = "Signed out" }) { Text("Sign out") }
                         }
                         Button(onClick = ::startConversation, enabled = profile != null && !talking) {
                             Text(if (talking) "Listening…" else "Talk to Home Assistant")
@@ -177,8 +174,8 @@ class MainActivity : ComponentActivity() {
         )
         profile = current
         store.save(current)
-        credentials.setAccessToken(tokenInput)
-        status = "Saved. Your access token stays on this device."
+        sendBroadcast(Intent(BridgeVoiceInteractionService.ACTION_CONFIGURATION_CHANGED).setPackage(packageName))
+        status = "Saved Home Assistant connection"
     }
 
     private fun startDiscovery() {
@@ -221,20 +218,31 @@ class MainActivity : ComponentActivity() {
             microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
-        if (tokenInput.isBlank()) { status = "Add a Home Assistant access token, then save the server"; return }
-        credentials.setAccessToken(tokenInput)
+        if (!credentials.isSignedIn()) { status = "Sign in to Home Assistant first"; return }
         talking = true
         conversation = ""
         lifecycleScope.launch {
             try {
                 val candidates = saved.candidates(store.currentWifiSsid()).ifEmpty { listOf(saved.primaryUrl) }
                 val reachable = org.homeassistant.voicebridge.network.UrlReachability().firstReachable(candidates) ?: saved.primaryUrl
-                val reply = AssistAudioClient(this@MainActivity).run(reachable, tokenInput) { message -> runOnUiThread { status = message } }
+                val accessToken = withContext(Dispatchers.IO) { HomeAssistantOAuth(applicationContext).validAccessToken(reachable) }
+                val reply = AssistAudioClient(this@MainActivity).run(reachable, accessToken, onStatus = { message -> runOnUiThread { status = message } })
                 conversation = reply
                 status = "Ready"
             } catch (e: Exception) {
                 status = e.message ?: "Voice request failed"
             } finally { talking = false }
         }
+    }
+
+    private fun beginOAuth() {
+        val current = profile ?: return
+        runCatching { HomeAssistantOAuth(this).begin(current.primaryUrl) }
+            .onFailure { status = it.message ?: "Could not start Home Assistant sign-in" }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::credentials.isInitialized && credentials.isSignedIn()) status = "Signed in to Home Assistant"
     }
 }
