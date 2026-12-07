@@ -10,7 +10,7 @@ This is an early developer preview. The Android project builds an installable de
 - Separate primary, internal, and external server URLs, with per-Wi-Fi routing fields in the profile model.
 - Android Assistant role registration and a minimal setup screen.
 - Tap-to-talk capture at 16 kHz mono PCM, local silence cutoff, and streaming to the Assist WebSocket pipeline.
-- Local “Hey Jarvis” detection while Voice Bridge is the selected Android assistant, with short on-device pre-roll and a 420 ms end-of-speech silence cutoff. Audio is sent to Home Assistant only after local detection and capture.
+- Local “Hey Jarvis” detection while Voice Bridge is the selected Android assistant, with short on-device pre-roll and a 420 ms end-of-speech silence cutoff. Audio remains on the device until a local wake-word match; after that match, the app streams pre-roll and live microphone chunks to Assist.
 - Home Assistant OAuth authorization-code login with token refresh and encrypted token storage using Android Keystore.
 - The microWakeWord native runtime and the included English “Hey Jarvis” model.
 
@@ -31,8 +31,8 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 1. Install the debug APK on an Android 8.0+ device with a microphone.
 2. Enter the Home Assistant URL, or select an instance found by local mDNS discovery.
 3. Save the connection, then choose **Sign in to Home Assistant** and authorize the app in the browser. Access and refresh tokens are stored encrypted on the device.
-4. Grant microphone permission and select Voice Bridge as the Android assistant to enable local “Hey Jarvis” detection. Say the wake phrase followed immediately by a command. Captured 16 kHz mono PCM is sent to the configured Assist pipeline after 420 ms of silence.
-5. For manual operation, use the app's “Talk to Home Assistant” button instead.
+4. Grant microphone permission and select Voice Bridge as the Android assistant to enable local “Hey Jarvis” detection. Say the wake phrase followed immediately by a command. PCM is streamed to Assist as you speak and the stream closes after 420 ms of silence.
+5. If Voice Bridge is not selected as the Android assistant, use the app's “Talk to Home Assistant” button for manual operation.
 
 For remote access, configure an HTTPS external URL. Internal/external selection uses the configured Wi-Fi SSID list when the platform allows access to the SSID; otherwise it falls back to the primary URL and checks candidate URLs for reachability.
 

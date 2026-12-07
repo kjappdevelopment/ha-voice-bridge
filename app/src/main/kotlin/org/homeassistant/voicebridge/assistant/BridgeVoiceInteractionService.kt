@@ -33,7 +33,12 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
     private lateinit var credentials: CredentialStore
 
     private val configReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) = startMonitorIfReady()
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (this@BridgeVoiceInteractionService::credentials.isInitialized && !credentials.hasRefreshToken()) {
+                running.set(false)
+                monitorThread?.interrupt()
+            } else startMonitorIfReady()
+        }
     }
 
     override fun onCreate() {
@@ -60,7 +65,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
 
     private fun startMonitorIfReady() {
         if (running.get() || !this::profileStore.isInitialized) return
-        val ready = profileStore.load() != null && credentials.getAccessToken().isNotBlank()
+        val ready = profileStore.load() != null && credentials.hasRefreshToken()
         val microphoneGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!ready || !microphoneGranted) {
             Log.i(TAG, "Wake-word monitor is waiting for server setup and microphone permission")
@@ -82,16 +87,37 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                 slidingWindowSize = metadata.optInt("sliding_window_size", 5),
             ).use { detector ->
                 while (running.get() && !Thread.currentThread().isInterrupted) {
+                    val profile = profileStore.load() ?: break
+                    val connectionResult = runCatching {
+                        runBlocking {
+                            val candidates = profile.candidates(profileStore.currentWifiSsid()).ifEmpty { listOf(profile.primaryUrl) }
+                            val url = UrlReachability().firstReachable(candidates) ?: candidates.first()
+                            val token = HomeAssistantOAuth(applicationContext).validAccessToken(url)
+                            url to token
+                        }
+                    }
+                    if (connectionResult.isFailure) {
+                        Log.w(TAG, "Home Assistant connection is unavailable; local wake-word listening will retry", connectionResult.exceptionOrNull())
+                        Thread.sleep(2500)
+                        continue
+                    }
+                    val connection = connectionResult.getOrThrow()
                     val minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                     if (minBuffer <= 0) error("This device cannot record 16 kHz mono audio")
                     val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, 6400))
                     try {
                         recorder.startRecording()
-                        val utterance = listenUntilWakeWord(recorder, detector)
-                        if (utterance != null && running.get()) {
-                            recorder.stop()
-                            Log.i(TAG, "Local wake word detected; sending buffered command to Home Assistant")
-                            runAssist(utterance)
+                        val preRoll = listenUntilWakeWord(recorder, detector)
+                        if (preRoll != null && running.get()) {
+                            Log.i(TAG, "Local wake word detected; opening Assist and streaming audio")
+                            val stream = AssistAudioClient(applicationContext).open(connection.first, connection.second) { Log.i(TAG, it) }
+                            try {
+                                preRoll.forEach(stream::sendAudio)
+                                captureCommand(recorder, stream)
+                                stream.finishAudio()
+                                runCatching { recorder.stop() }
+                                stream.awaitCompletion()
+                            } finally { stream.close() }
                             detector.reset()
                         }
                     } catch (e: Exception) {
@@ -110,7 +136,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         }
     }
 
-    private fun listenUntilWakeWord(recorder: AudioRecord, detector: MicroWakeWord): ShortArray? {
+    private fun listenUntilWakeWord(recorder: AudioRecord, detector: MicroWakeWord): List<ShortArray>? {
         val chunk = ShortArray(CHUNK_SAMPLES)
         val ring = ArrayDeque<ShortArray>()
         var ringSamples = 0
@@ -119,10 +145,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             if (count <= 0) continue
             val frame = chunk.copyOf(count)
             if (detector.processAudio(frame)) {
-                val captured = ArrayList<Short>(ringSamples + SAMPLE_RATE * 8)
-                ring.forEach { samples -> samples.forEach(captured::add) }
-                frame.forEach(captured::add)
-                return captureCommand(recorder, captured)
+                return ring.toList() + frame
             }
             ring.addLast(frame)
             ringSamples += frame.size
@@ -132,9 +155,9 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
     }
 
     /** Keep a short local pre-roll, then end the utterance after 420 ms of silence. */
-    private fun captureCommand(recorder: AudioRecord, captured: ArrayList<Short>): ShortArray {
+    private fun captureCommand(recorder: AudioRecord, stream: AssistAudioClient.StreamingRun) {
         val chunk = ShortArray(CHUNK_SAMPLES)
-        var speech = false
+        var speech = true // The wake phrase itself is speech; silence counting starts after detection.
         var quietMs = 0
         var elapsedMs = 0
         while (running.get() && elapsedMs < 12_000) {
@@ -144,24 +167,11 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
             if (peak > SPEECH_PEAK_THRESHOLD) { speech = true; quietMs = 0 }
             else if (speech) quietMs += count * 1000 / SAMPLE_RATE
-            for (i in 0 until count) captured.add(chunk[i])
+            stream.sendAudio(chunk.copyOf(count))
             val duration = count * 1000 / SAMPLE_RATE
             elapsedMs += duration
             if (speech && elapsedMs >= MIN_AFTER_WAKE_MS && quietMs >= END_SILENCE_MS) break
         }
-        return captured.toShortArray()
-    }
-
-    private fun runAssist(audio: ShortArray) {
-        val profile = profileStore.load() ?: return
-        runCatching {
-            runBlocking {
-                val candidates = profile.candidates(profileStore.currentWifiSsid()).ifEmpty { listOf(profile.primaryUrl) }
-                val url = UrlReachability().firstReachable(candidates) ?: profile.primaryUrl
-                val token = HomeAssistantOAuth(applicationContext).validAccessToken(url)
-                AssistAudioClient(applicationContext).run(url, token, { Log.i(TAG, it) }, audio)
-            }
-        }.onFailure { Log.e(TAG, "Assist pipeline request failed", it) }
     }
 
     companion object {

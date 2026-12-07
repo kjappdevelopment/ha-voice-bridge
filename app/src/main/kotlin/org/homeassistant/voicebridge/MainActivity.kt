@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
     private var wifiInput by mutableStateOf("")
     private var conversation by mutableStateOf("")
     private var talking by mutableStateOf(false)
+    private var assistantSelected by mutableStateOf(false)
     private var discoveryJob: Job? = null
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         status = if (granted) "Microphone is ready" else "Microphone permission is needed for voice input"
@@ -148,10 +149,14 @@ class MainActivity : ComponentActivity() {
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = ::beginOAuth, enabled = profile != null) { Text(if (credentials.isSignedIn()) "Sign in again" else "Sign in to Home Assistant") }
-                            if (credentials.isSignedIn()) OutlinedButton(onClick = { credentials.clear(); status = "Signed out" }) { Text("Sign out") }
+                            if (credentials.isSignedIn()) OutlinedButton(onClick = {
+                                credentials.clear()
+                                sendBroadcast(Intent(BridgeVoiceInteractionService.ACTION_CONFIGURATION_CHANGED).setPackage(packageName))
+                                status = "Signed out"
+                            }) { Text("Sign out") }
                         }
-                        Button(onClick = ::startConversation, enabled = profile != null && !talking) {
-                            Text(if (talking) "Listening…" else "Talk to Home Assistant")
+                        Button(onClick = ::startConversation, enabled = profile != null && !talking && !assistantSelected) {
+                            Text(when { talking -> "Listening…"; assistantSelected -> "Say Hey Jarvis"; else -> "Talk to Home Assistant" })
                         }
                     }
                 }
@@ -224,7 +229,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val candidates = saved.candidates(store.currentWifiSsid()).ifEmpty { listOf(saved.primaryUrl) }
-                val reachable = org.homeassistant.voicebridge.network.UrlReachability().firstReachable(candidates) ?: saved.primaryUrl
+                val reachable = org.homeassistant.voicebridge.network.UrlReachability().firstReachable(candidates) ?: candidates.first()
                 val accessToken = withContext(Dispatchers.IO) { HomeAssistantOAuth(applicationContext).validAccessToken(reachable) }
                 val reply = AssistAudioClient(this@MainActivity).run(reachable, accessToken, onStatus = { message -> runOnUiThread { status = message } })
                 conversation = reply
@@ -243,6 +248,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roles = getSystemService(Context.ROLE_SERVICE) as RoleManager
+            assistantSelected = roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && roles.isRoleHeld(RoleManager.ROLE_ASSISTANT)
+        }
         if (::credentials.isInitialized && credentials.isSignedIn()) status = "Signed in to Home Assistant"
     }
 }
