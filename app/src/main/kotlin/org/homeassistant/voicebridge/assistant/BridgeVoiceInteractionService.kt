@@ -357,10 +357,6 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             } finally {
                 runCatching { if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop() }
             } ?: break
-            // Keep the promised follow-up window available after STT finishes. Recognition latency
-            // must not consume the user's chance to continue the conversation.
-            deadline = SystemClock.elapsedRealtime() + FOLLOW_UP_WINDOW_MS
-
             val transcriptRun = client.openTranscription(
                 baseUrl, token, conversationId, deviceId,
                 onStatus = { Log.i(TAG, it) },
@@ -460,7 +456,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                     preRollSamples -= preRoll.removeFirst().size
                 }
             }
-            if (speechDetected && quietMs >= END_SILENCE_MS) {
+            if (speechDetected && quietMs >= FOLLOW_UP_END_SILENCE_MS) {
                 Log.i(TAG, "Follow-up audio captured; elapsedMs=$elapsedMs peak=$maxPeak prerollSamples=$capturedPreRollSamples utteranceSamples=${utterance.sumOf { it.size }}")
                 return utterance
             }
@@ -506,10 +502,11 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val CHUNK_SAMPLES = 1600
         private const val PREROLL_SAMPLES = SAMPLE_RATE * 8 / 10
         private const val SPEECH_PEAK_THRESHOLD = 300
-        private const val END_SILENCE_MS = 420
+        private const val END_SILENCE_MS = 650
         private const val COMMAND_START_TIMEOUT_MS = 5000
         private const val FOLLOW_UP_WINDOW_MS = 10_000L
         private const val FOLLOW_UP_PREROLL_SAMPLES = SAMPLE_RATE / 5
+        private const val FOLLOW_UP_END_SILENCE_MS = 650
         private const val TOKEN_REFRESH_CHECK_MS = 30_000L
         private const val WAKEWORD_DIAGNOSTIC_INTERVAL_MS = 1_000L
     }
