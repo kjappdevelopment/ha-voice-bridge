@@ -374,12 +374,13 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             } finally { transcriptRun.close() }
 
             if (transcript.isBlank()) continue
-            Log.i(TAG, "Follow-up transcribed; chars=${transcript.length}, directed=${soundsDirectedAtAssistant(transcript, context)}")
+            val direction = followUpDirection(transcript, context)
+            Log.i(TAG, "Follow-up transcribed; chars=${transcript.length}, route=${direction ?: "ignored-as-unrelated"}")
             if (isStopListeningRequest(transcript)) {
                 Log.i(TAG, "User asked to stop listening; ending the assistant session")
                 break
             }
-            if (!soundsDirectedAtAssistant(transcript, context)) continue
+            if (direction == null) continue
 
             val responseRun = openResponseRun(client, baseUrl, token, transcript, conversationId, deviceId) { Log.i(TAG, it) }
             val response = try {
@@ -419,8 +420,12 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
     private fun captureFollowUp(recorder: AudioRecord, deadline: Long): List<ShortArray>? {
         val chunk = ShortArray(CHUNK_SAMPLES)
         val utterance = ArrayList<ShortArray>()
+        val preRoll = ArrayDeque<ShortArray>()
+        var preRollSamples = 0
         var speechDetected = false
         var quietMs = 0
+        var elapsedMs = 0
+        var maxPeak = 0
         while (running.get() && SystemClock.elapsedRealtime() < deadline) {
             val count = recorder.read(chunk, 0, chunk.size)
             if (count < 0) error("AudioRecord read failed ($count)")
@@ -428,32 +433,55 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             val frame = chunk.copyOf(count)
             var peak = 0
             for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
+            maxPeak = maxOf(maxPeak, peak)
+            val durationMs = count * 1000 / SAMPLE_RATE
+            elapsedMs += durationMs
+            var capturedPreRollSamples = 0
             if (peak > SPEECH_PEAK_THRESHOLD) {
+                if (!speechDetected) {
+                    capturedPreRollSamples = preRollSamples
+                    utterance.addAll(preRoll)
+                    preRoll.clear()
+                    preRollSamples = 0
+                }
                 speechDetected = true
                 quietMs = 0
+                utterance += frame
             } else if (speechDetected) {
-                quietMs += count * 1000 / SAMPLE_RATE
+                quietMs += durationMs
+                utterance += frame
+            } else {
+                preRoll.addLast(frame)
+                preRollSamples += frame.size
+                while (preRollSamples > FOLLOW_UP_PREROLL_SAMPLES && preRoll.isNotEmpty()) {
+                    preRollSamples -= preRoll.removeFirst().size
+                }
             }
-            if (speechDetected) utterance += frame
-            if (speechDetected && quietMs >= END_SILENCE_MS) return utterance
+            if (speechDetected && quietMs >= END_SILENCE_MS) {
+                Log.i(TAG, "Follow-up audio captured; elapsedMs=$elapsedMs peak=$maxPeak prerollSamples=$capturedPreRollSamples utteranceSamples=${utterance.sumOf { it.size }}")
+                return utterance
+            }
         }
+        Log.i(TAG, "Follow-up capture window ended; elapsedMs=$elapsedMs speechDetected=$speechDetected peak=$maxPeak")
         return utterance.takeIf { speechDetected }
     }
 
-    /** Accepts wake-word calls, clear home-control commands, and context-linked follow-ups. */
-    private fun soundsDirectedAtAssistant(utterance: String, previousContext: String): Boolean {
+    /** Routes clear requests about the home and follow-ups related to the active exchange. */
+    private fun followUpDirection(utterance: String, previousContext: String): String? {
         val text = utterance.lowercase().replace(Regex("[^a-z0-9' ]"), " ").trim().replace(Regex("\\s+"), " ")
-        if (text.isBlank()) return false
-        if (Regex("^(hey )?jarvis\\b").containsMatchIn(text)) return true
-        if (Regex("^(please )?(turn|switch|set|change|open|close|lock|unlock|dim|brighten|increase|decrease|start|stop|pause|resume|play|activate|deactivate|arm|disarm)\\b").containsMatchIn(text)) return true
+        if (text.isBlank()) return null
+        if (Regex("^(hey )?jarvis\\b").containsMatchIn(text)) return "wake-word"
+        if (Regex("^(please )?(turn|switch|set|change|open|close|lock|unlock|dim|brighten|increase|decrease|start|stop|pause|resume|play|activate|deactivate|arm|disarm)\\b").containsMatchIn(text)) return "home-command"
         val stopWords = setOf("what", "when", "where", "which", "about", "that", "this", "with", "from", "have", "does", "your", "please", "could", "would", "should", "there", "they", "them", "then", "into", "just", "want", "like")
         val contextWords = previousContext.lowercase().split(Regex("[^a-z0-9]+"))
             .filter { it.length >= 4 && it !in stopWords }.toSet()
         val words = text.split(' ').toSet()
         val contextMatch = words.intersect(contextWords).isNotEmpty()
-        if (contextMatch && Regex("^(and |also |what about |how about |what if |can you |could you |would you |is it |are they |will it |does it |what's |what is |where is |how many )").containsMatchIn(text)) return true
-        if (Regex("^(what's|what is|how's|how is|tell me|give me).*(weather|forecast|temperature|time|date|news|sunrise|sunset)").containsMatchIn(text)) return true
-        return false
+        val questionOrRequest = Regex("^(?:and |also |what |what's |what is |who |where |when |why |how |how's |how is |how many |is |are |do |does |did |can |could |would |will |should |which |any |tell me |give me |check |find |list |count )").containsMatchIn(text)
+        val homeTopic = Regex("\\b(light|lights|lamp|lamps|fan|fans|switch|switches|outlet|plug|tv|television|lock|door|garage|blind|curtain|cover|thermostat|climate|vacuum|music|speaker|weather|forecast|temperature|degrees|time|date|sunrise|sunset|home|house|room|upstairs|downstairs)\\b").containsMatchIn(text)
+        if (questionOrRequest && contextMatch) return "context-linked-question"
+        if (questionOrRequest && homeTopic) return "home-question"
+        return null
     }
 
     private fun isStopListeningRequest(utterance: String): Boolean = Regex(
@@ -476,6 +504,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val END_SILENCE_MS = 420
         private const val COMMAND_START_TIMEOUT_MS = 5000
         private const val FOLLOW_UP_WINDOW_MS = 10_000L
+        private const val FOLLOW_UP_PREROLL_SAMPLES = SAMPLE_RATE / 5
         private const val TOKEN_REFRESH_CHECK_MS = 30_000L
         private const val WAKEWORD_DIAGNOSTIC_INTERVAL_MS = 1_000L
     }
