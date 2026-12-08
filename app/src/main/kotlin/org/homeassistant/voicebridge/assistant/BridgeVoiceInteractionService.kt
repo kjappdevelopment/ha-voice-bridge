@@ -149,10 +149,15 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                 val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, 6400))
                 try {
                     recorder.startRecording()
-                    val preRoll = listenUntilWakeWord(recorder, detector)
+                    val preRoll = listenUntilWakeWord(recorder, detector) {
+                        runCatching {
+                            token = runBlocking { HomeAssistantOAuth(applicationContext).validAccessToken(baseUrl) }
+                        }.onFailure { Log.w(TAG, "Could not refresh the Home Assistant session while listening; will retry", it) }
+                    }
                     if (preRoll != null && running.get()) {
                         Log.i(TAG, "Local wake word detected; showing assistant indicator and opening Assist STT")
                         showIndicator(BridgeVoiceInteractionSession.STATE_LISTENING)
+                        token = runBlocking { HomeAssistantOAuth(applicationContext).validAccessToken(baseUrl) }
                         val client = AssistAudioClient(applicationContext)
                         var transcriptRun = client.openTranscription(
                             baseUrl,
@@ -222,11 +227,16 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         }
     }
 
-    private fun listenUntilWakeWord(recorder: AudioRecord, detector: MicroWakeWord): List<ShortArray>? {
+    private fun listenUntilWakeWord(recorder: AudioRecord, detector: MicroWakeWord, refreshSession: () -> Unit): List<ShortArray>? {
         val chunk = ShortArray(CHUNK_SAMPLES)
         val ring = ArrayDeque<ShortArray>()
         var ringSamples = 0
+        var nextSessionCheck = SystemClock.elapsedRealtime() + TOKEN_REFRESH_CHECK_MS
         while (running.get()) {
+            if (SystemClock.elapsedRealtime() >= nextSessionCheck) {
+                refreshSession()
+                nextSessionCheck = SystemClock.elapsedRealtime() + TOKEN_REFRESH_CHECK_MS
+            }
             val count = recorder.read(chunk, 0, chunk.size)
             if (count < 0) error("AudioRecord read failed ($count)")
             if (count == 0) continue
@@ -440,5 +450,6 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val END_SILENCE_MS = 420
         private const val COMMAND_START_TIMEOUT_MS = 5000
         private const val FOLLOW_UP_WINDOW_MS = 10_000L
+        private const val TOKEN_REFRESH_CHECK_MS = 30_000L
     }
 }
