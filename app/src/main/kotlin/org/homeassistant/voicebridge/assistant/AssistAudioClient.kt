@@ -55,7 +55,7 @@ class AssistAudioClient(private val context: Context) {
         conversationId: String?,
         deviceId: String?,
         onStatus: (String) -> Unit = {},
-    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "intent", "tts", null, text, conversationId, deviceId)
+    ): StreamingRun = openPipeline(baseUrl, accessToken, onStatus, "intent", "intent", null, text, conversationId, deviceId)
 
     fun runTts(
         baseUrl: String,
@@ -102,14 +102,30 @@ class AssistAudioClient(private val context: Context) {
         deviceId: String?,
         onStatus: (String) -> Unit = {},
     ): StreamingRun {
-        val run = openText(baseUrl, accessToken, text, conversationId, deviceId, onStatus)
-        try {
-            run.awaitRunStart()
-            return run
-        } catch (e: Exception) {
-            run.close()
-            throw e
-        }
+        val intentRun = openText(
+            baseUrl,
+            accessToken,
+            AssistCommandScope.withConversationalVoice(text),
+            conversationId,
+            deviceId,
+            onStatus,
+        )
+        val (responseText, responseConversationId) = try {
+            intentRun.awaitRunStart()
+            intentRun.awaitCompletion()
+            (intentRun.responseText().ifBlank { "I'm not sure yet. Could you ask me another way?" }) to
+                (intentRun.conversationId() ?: conversationId)
+        } finally { intentRun.close() }
+        val spokenText = SpokenTextNormalizer.normalize(responseText)
+        Log.i(TAG, "Preparing spoken response; chars=${spokenText.length}")
+        return runTts(
+            baseUrl,
+            accessToken,
+            spokenText,
+            responseConversationId,
+            deviceId,
+            onStatus,
+        )
     }
 
     /** Push-to-talk wrapper; the always-on monitor uses [open] and sends audio live from its existing recorder. */
@@ -185,7 +201,7 @@ class AssistAudioClient(private val context: Context) {
         @Volatile private var authenticationRejected = false
         @Volatile private var errorMessage: String? = null
         @Volatile private var transcriptionText = ""
-        @Volatile private var responseText = ""
+        @Volatile private var responseText = if (startStage == "tts") inputText.orEmpty() else ""
         @Volatile private var conversationId = requestedConversationId
         @Volatile private var ttsPlaybackRequested = false
         @Volatile private var audioPacketLogged = false
@@ -318,6 +334,7 @@ class AssistAudioClient(private val context: Context) {
         }
 
         fun transcript(): String = transcriptionText
+        fun responseText(): String = responseText
         fun conversationId(): String? = conversationId
         fun wasAuthenticationRejected(): Boolean = authenticationRejected
 

@@ -30,4 +30,6 @@ object AssistCommandScope {
         val names = domains.joinToString(", ") { "`$it`" }
         return "$utterance\n[Home control safety: perform only the requested action on $names entities. If the user names a room, target that room even when it differs from the device area. For an unqualified control command, use the area assigned to the device that started this Assist run; if there is no matching entity there, ask for clarification without changing anything. For unqualified questions about home state or counts, use the whole home unless the user names a room. After a successful action, respond exactly: Done.]"
     }
+
+    fun withConversationalVoice(utterance: String): String = "$utterance\n[Voice response style: Sound like a familiar, thoughtful home assistant: warm, relaxed, and natural, without being overly familiar or formal. Answer directly and keep ordinary answers to one or two short sentences. Skip generic greetings, sign-offs, and follow-up questions unless clarification is needed. Use current Home Assistant state for factual home questions. Say temperatures with the unit spelled out, and read numeric ranges as “from X to Y”.]"
 }
