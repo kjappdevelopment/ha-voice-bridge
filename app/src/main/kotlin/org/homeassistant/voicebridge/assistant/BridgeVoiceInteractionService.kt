@@ -259,7 +259,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         var quietMs = 0
         var elapsedMs = 0
         var maxPeak = 0
-        while (running.get() && elapsedMs < 12_000) {
+        while (running.get() && elapsedMs < 12_000 && !stream.shouldStopCommandCapture()) {
             val count = recorder.read(chunk, 0, chunk.size)
             if (count < 0) error("AudioRecord read failed ($count)")
             if (count == 0) continue

@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -189,6 +190,7 @@ class AssistAudioClient(private val context: Context) {
         @Volatile private var ttsPlaybackRequested = false
         @Volatile private var audioPacketLogged = false
         @Volatile private var player: MediaPlayer? = null
+        private val openedAtMs = SystemClock.elapsedRealtime()
         internal var socket: WebSocket? = null
 
         internal val listener = object : WebSocketListener() {
@@ -259,7 +261,10 @@ class AssistAudioClient(private val context: Context) {
                 "intent-end" -> {
                     val speech = data.optJSONObject("intent_output")?.optJSONObject("response")
                         ?.optJSONObject("speech")?.optJSONObject("plain")?.optString("speech")
-                    if (!speech.isNullOrBlank()) responseText = speech
+                    if (!speech.isNullOrBlank()) {
+                        responseText = speech
+                        Log.i(TAG, "Assist response text ready; chars=${speech.length} elapsedMs=${SystemClock.elapsedRealtime() - openedAtMs}")
+                    }
                 }
                 "tts-end" -> playResponse(data.optJSONObject("tts_output"))
                 "tts-start" -> onStatus("Speaking…")
@@ -268,7 +273,7 @@ class AssistAudioClient(private val context: Context) {
                     Log.w(TAG, "Assist pipeline error: $errorMessage")
                 }
                 "run-end" -> {
-                    Log.i(TAG, "Assist run-end stage=$startStage transcriptChars=${transcriptionText.length}")
+                    Log.i(TAG, "Assist run-end stage=$startStage transcriptChars=${transcriptionText.length} elapsedMs=${SystemClock.elapsedRealtime() - openedAtMs}")
                     runFinished.countDown()
                 }
             }
@@ -277,14 +282,18 @@ class AssistAudioClient(private val context: Context) {
         /** Sends immediately once run-start provides the binary handler; otherwise preserves ordered pre-roll. */
         fun sendAudio(samples: ShortArray) {
             synchronized(lock) {
+                if (runFinished.count == 0L) return
                 if (!sttStarted || handlerId < 0) pendingAudio.addLast(samples.copyOf()) else sendSamplesLocked(samples)
             }
         }
 
+        /** Successful STT can finish from Home Assistant's VAD before local peak-based capture ends. */
+        fun shouldStopCommandCapture(): Boolean = runFinished.count == 0L && !authenticationRejected
+
         fun finishAudio() {
             synchronized(lock) {
                 audioEnded = true
-                if (sttStarted && handlerId >= 0) sendAudioEndLocked()
+                if (runFinished.count > 0L && sttStarted && handlerId >= 0) sendAudioEndLocked()
             }
         }
 
@@ -353,15 +362,29 @@ class AssistAudioClient(private val context: Context) {
                     "Refusing TTS audio from a different server"
                 }
                 val request = Request.Builder().url(audioUrl).header("Authorization", "Bearer $accessToken").build()
+                val downloadStartedAt = SystemClock.elapsedRealtime()
                 http.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "TTS audio request failed (${response.code})" }
                     val file = File.createTempFile("voice-bridge-", ".audio", context.cacheDir)
-                    file.writeBytes(response.body?.bytes() ?: error("TTS audio was empty"))
+                    val audioBytes = response.body?.bytes() ?: error("TTS audio was empty")
+                    file.writeBytes(audioBytes)
+                    Log.i(TAG, "TTS audio downloaded; bytes=${audioBytes.size} elapsedMs=${SystemClock.elapsedRealtime() - downloadStartedAt}")
+                    var playbackStartedAt = 0L
                     player = MediaPlayer().apply {
                         setDataSource(file.absolutePath)
-                        setOnPreparedListener { it.start() }
-                        setOnCompletionListener { it.release(); file.delete(); playbackFinished.countDown() }
-                        setOnErrorListener { mp, _, _ -> mp.release(); file.delete(); playbackFinished.countDown(); true }
+                        setOnPreparedListener {
+                            playbackStartedAt = SystemClock.elapsedRealtime()
+                            it.start()
+                            Log.i(TAG, "TTS playback started")
+                        }
+                        setOnCompletionListener {
+                            Log.i(TAG, "TTS playback completed; elapsedMs=${SystemClock.elapsedRealtime() - playbackStartedAt}")
+                            it.release(); file.delete(); playbackFinished.countDown()
+                        }
+                        setOnErrorListener { mp, _, _ ->
+                            Log.w(TAG, "TTS playback failed")
+                            mp.release(); file.delete(); playbackFinished.countDown(); true
+                        }
                         prepareAsync()
                     }
                 }

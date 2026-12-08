@@ -25,8 +25,8 @@ class BridgeVoiceInteractionSessionService : VoiceInteractionSessionService() {
 
         fun hideIndicator() {
             mainHandler.post {
-                Log.i(TAG, "Hiding assistant chrome")
-                activeSession?.hide()
+                Log.i(TAG, "Finishing assistant chrome session")
+                activeSession?.finish()
                 activeSession = null
                 pendingState = BridgeVoiceInteractionSession.STATE_LISTENING
             }
