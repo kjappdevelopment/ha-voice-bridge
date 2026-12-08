@@ -110,11 +110,13 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         val metadata = assets.open("wakeword/hey_jarvis.json").bufferedReader().use { JSONObject(it.readText()) }.getJSONObject("micro")
         val rawModel = assets.open("wakeword/hey_jarvis.tflite").use { it.readBytes() }
         val model = ByteBuffer.allocateDirect(rawModel.size).apply { put(rawModel); flip() }
+        val probabilityCutoff = metadata.optDouble("probability_cutoff", 0.97).toFloat()
+        val slidingWindowSize = metadata.optInt("sliding_window_size", 5)
         MicroWakeWord(
             modelBuffer = model,
             featureStepSizeMs = metadata.optInt("feature_step_size", 10),
-            probabilityCutoff = metadata.optDouble("probability_cutoff", 0.97).toFloat(),
-            slidingWindowSize = metadata.optInt("sliding_window_size", 5),
+            probabilityCutoff = probabilityCutoff,
+            slidingWindowSize = slidingWindowSize,
         ).use { detector ->
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val profile = profileStore.load()
@@ -149,7 +151,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                 val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, 6400))
                 try {
                     recorder.startRecording()
-                    val preRoll = listenUntilWakeWord(recorder, detector) {
+                    val preRoll = listenUntilWakeWord(recorder, detector, probabilityCutoff, slidingWindowSize) {
                         runCatching {
                             token = runBlocking { HomeAssistantOAuth(applicationContext).validAccessToken(baseUrl) }
                         }.onFailure { Log.w(TAG, "Could not refresh the Home Assistant session while listening; will retry", it) }
@@ -227,11 +229,20 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         }
     }
 
-    private fun listenUntilWakeWord(recorder: AudioRecord, detector: MicroWakeWord, refreshSession: () -> Unit): List<ShortArray>? {
+    private fun listenUntilWakeWord(
+        recorder: AudioRecord,
+        detector: MicroWakeWord,
+        probabilityCutoff: Float,
+        slidingWindowSize: Int,
+        refreshSession: () -> Unit,
+    ): List<ShortArray>? {
         val chunk = ShortArray(CHUNK_SAMPLES)
         val ring = ArrayDeque<ShortArray>()
         var ringSamples = 0
         var nextSessionCheck = SystemClock.elapsedRealtime() + TOKEN_REFRESH_CHECK_MS
+        var nextDiagnosticLog = SystemClock.elapsedRealtime() + WAKEWORD_DIAGNOSTIC_INTERVAL_MS
+        var maxWindowAverage = 0
+        var latestDiagnostics = detector.diagnostics()
         while (running.get()) {
             if (SystemClock.elapsedRealtime() >= nextSessionCheck) {
                 refreshSession()
@@ -241,8 +252,23 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             if (count < 0) error("AudioRecord read failed ($count)")
             if (count == 0) continue
             val frame = chunk.copyOf(count)
-            if (detector.processAudio(frame)) {
+            val detected = detector.processAudio(frame)
+            latestDiagnostics = detector.diagnostics()
+            maxWindowAverage = maxOf(maxWindowAverage, latestDiagnostics.windowAverage)
+            if (detected) {
+                Log.i(TAG, "Wake word accepted; windowPeak=$maxWindowAverage/${latestDiagnostics.cutoff} threshold=${probabilityCutoff} window=${slidingWindowSize} inferences=${latestDiagnostics.inferenceCount}")
                 return ring.toList() + frame
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now >= nextDiagnosticLog) {
+                Log.i(
+                    TAG,
+                    "Wake comparison: windowAvgPeak=$maxWindowAverage/${latestDiagnostics.cutoff} " +
+                        "last=${latestDiagnostics.lastProbability}/255 armed=${latestDiagnostics.detectionArmed} " +
+                        "threshold=${probabilityCutoff} window=${slidingWindowSize} inferences=${latestDiagnostics.inferenceCount}",
+                )
+                maxWindowAverage = latestDiagnostics.windowAverage
+                nextDiagnosticLog = now + WAKEWORD_DIAGNOSTIC_INTERVAL_MS
             }
             ring.addLast(frame)
             ringSamples += frame.size
@@ -425,7 +451,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             .filter { it.length >= 4 && it !in stopWords }.toSet()
         val words = text.split(' ').toSet()
         val contextMatch = words.intersect(contextWords).isNotEmpty()
-        if (contextMatch && Regex("^(and |also |what about |how about |what if |can you |could you |would you |is it |are they |will it |does it |what's |what is |where is )").containsMatchIn(text)) return true
+        if (contextMatch && Regex("^(and |also |what about |how about |what if |can you |could you |would you |is it |are they |will it |does it |what's |what is |where is |how many )").containsMatchIn(text)) return true
         if (Regex("^(what's|what is|how's|how is|tell me|give me).*(weather|forecast|temperature|time|date|news|sunrise|sunset)").containsMatchIn(text)) return true
         return false
     }
@@ -451,5 +477,6 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         private const val COMMAND_START_TIMEOUT_MS = 5000
         private const val FOLLOW_UP_WINDOW_MS = 10_000L
         private const val TOKEN_REFRESH_CHECK_MS = 30_000L
+        private const val WAKEWORD_DIAGNOSTIC_INTERVAL_MS = 1_000L
     }
 }

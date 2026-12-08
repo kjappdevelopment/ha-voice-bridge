@@ -232,6 +232,8 @@ bool MicroWakeWordEngine::processFeatureFrame(const int8_t* features) {
         return false;
     }
     uint8_t probability = output->data.uint8[0];
+    lastProbability_ = probability;
+    ++inferenceCount_;
 
     // Update sliding window
     ++lastNIndex_;
@@ -239,6 +241,9 @@ bool MicroWakeWordEngine::processFeatureFrame(const int8_t* features) {
         lastNIndex_ = 0;
     }
     recentProbabilities_[lastNIndex_] = probability;
+    uint32_t windowSum = 0;
+    for (auto value : recentProbabilities_) windowSum += value;
+    lastWindowAverage_ = static_cast<uint8_t>(windowSum / static_cast<uint32_t>(slidingWindowSize_));
 
     // Only increment ignore windows when below cutoff (cool-off from previous detection)
     if (probability < probabilityCutoff_) {
@@ -267,6 +272,15 @@ bool MicroWakeWordEngine::checkDetection() const {
 
     // Detection threshold: sum > cutoff * window_size
     return sum > static_cast<uint32_t>(probabilityCutoff_) * static_cast<uint32_t>(slidingWindowSize_);
+}
+
+MicroWakeWordEngine::Diagnostics MicroWakeWordEngine::diagnostics() const {
+    return Diagnostics{
+        lastProbability_,
+        lastWindowAverage_,
+        ignoreWindows_ >= 0,
+        inferenceCount_,
+    };
 }
 
 void MicroWakeWordEngine::resetDetectionState() {

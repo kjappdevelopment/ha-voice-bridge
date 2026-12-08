@@ -23,6 +23,12 @@
  */
 class MicroWakeWordEngine {
 public:
+    struct Diagnostics {
+        uint8_t lastProbability;
+        uint8_t windowAverage;
+        bool detectionArmed;
+        uint32_t inferenceCount;
+    };
     /**
      * @param modelData   Pointer to the TFLite flatbuffer model (copied internally, caller can free after construction)
      * @param modelSize   Size of the model data in bytes
@@ -56,6 +62,7 @@ public:
      * @return true if wake word was detected
      */
     [[nodiscard]] bool processAudio(const int16_t* samples, size_t numSamples);
+    [[nodiscard]] Diagnostics diagnostics() const;
 
     /**
      * Reset all internal state (frontend, feature buffer, detection state).
@@ -104,6 +111,9 @@ private:
     uint8_t probabilityCutoff_;  // quantized 0-255
     int slidingWindowSize_;
     std::vector<uint8_t> recentProbabilities_;
+    uint8_t lastProbability_ = 0;
+    uint8_t lastWindowAverage_ = 0;
+    uint32_t inferenceCount_ = 0;
     int lastNIndex_ = 0;
     int ignoreWindows_ = 0;
 

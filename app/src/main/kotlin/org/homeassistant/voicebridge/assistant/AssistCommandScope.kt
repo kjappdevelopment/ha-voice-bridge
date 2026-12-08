@@ -28,6 +28,6 @@ object AssistCommandScope {
         }
         if (domains.isEmpty() || Regex("\\b(everything|everything else|all devices|the whole room)\\b").containsMatchIn(text)) return utterance
         val names = domains.joinToString(", ") { "`$it`" }
-        return "$utterance\n[Home control safety: perform only the requested action on $names entities. If the user gives no location, use only the area assigned to the device that started this Assist run. Never widen an unqualified room command to the whole home or another area. If no matching entity exists in that area, ask for clarification without changing anything. After a successful action, respond exactly: Done.]"
+        return "$utterance\n[Home control safety: perform only the requested action on $names entities. If the user names a room, target that room even when it differs from the device area. For an unqualified control command, use the area assigned to the device that started this Assist run; if there is no matching entity there, ask for clarification without changing anything. For unqualified questions about home state or counts, use the whole home unless the user names a room. After a successful action, respond exactly: Done.]"
     }
 }

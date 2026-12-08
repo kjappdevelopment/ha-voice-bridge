@@ -41,7 +41,7 @@ import android.util.Log
 class MicroWakeWord(
     modelBuffer: ByteBuffer,
     featureStepSizeMs: Int,
-    probabilityCutoff: Float,
+    private val probabilityCutoff: Float,
     slidingWindowSize: Int,
 ) : Closeable {
 
@@ -72,6 +72,27 @@ class MicroWakeWord(
         check(nativeHandle != 0L) { "MicroWakeWord has been closed" }
         return nativeProcessAudio(nativeHandle, samples)
     }
+
+    /** Quantized model outputs used by its sliding-window comparison. Values are in 0..255. */
+    fun diagnostics(): Diagnostics {
+        check(nativeHandle != 0L) { "MicroWakeWord has been closed" }
+        val packed = nativeGetDiagnostics(nativeHandle).toULong()
+        return Diagnostics(
+            lastProbability = ((packed shr 8) and 0xffuL).toInt(),
+            windowAverage = (packed and 0xffuL).toInt(),
+            detectionArmed = ((packed shr 16) and 1uL) == 1uL,
+            inferenceCount = (packed shr 32).toInt(),
+            cutoff = (probabilityCutoff * 255f).toInt(),
+        )
+    }
+
+    data class Diagnostics(
+        val lastProbability: Int,
+        val windowAverage: Int,
+        val detectionArmed: Boolean,
+        val inferenceCount: Int,
+        val cutoff: Int,
+    )
 
     /**
      * Reset all internal state (frontend, feature buffer, detection state).
@@ -137,6 +158,9 @@ class MicroWakeWord(
 
         @JvmStatic
         external fun nativeProcessAudio(handle: Long, samples: ShortArray): Boolean
+
+        @JvmStatic
+        external fun nativeGetDiagnostics(handle: Long): Long
 
         @JvmStatic
         external fun nativeReset(handle: Long)

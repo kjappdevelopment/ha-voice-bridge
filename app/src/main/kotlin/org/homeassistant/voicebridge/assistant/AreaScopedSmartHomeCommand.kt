@@ -19,15 +19,27 @@ class AreaScopedSmartHomeCommand {
         deviceId: String?,
         utterance: String,
     ): String? {
+        answerIfSimpleLightCount(baseUrl, accessToken, utterance)?.let { return it }
         val command = parseCommand(utterance) ?: return clarifyUnsupportedTypedCommand(utterance)
         val safeBaseUrl = requireSafeHomeAssistantUrl(baseUrl).trimEnd('/')
-        val device = deviceId?.takeIf { it.isNotBlank() }
-            ?: return "I couldn't determine this device's Home Assistant room. Which room or device did you mean?"
-        val area = resolveArea(safeBaseUrl, accessToken, device)
-            ?: return "This device has no Home Assistant room assigned. Which room or device did you mean?"
+        val area = when {
+            isWholeHomeRequest(utterance) -> resolveDomainEntities(safeBaseUrl, accessToken, command.target)
+            else -> {
+                val requestedArea = findNamedArea(safeBaseUrl, accessToken, utterance)
+                when {
+                    requestedArea != null -> resolveArea(safeBaseUrl, accessToken, requestedArea.id)
+                        ?: return "I couldn't load the Home Assistant area ${requestedArea.name}. Which room did you mean?"
+                    mentionsUnresolvedLocation(utterance) || hasUnresolvedAreaPrefix(command) -> return "I couldn't match that room to a Home Assistant area. Which room did you mean?"
+                    deviceId.isNullOrBlank() -> return "I couldn't determine this device's Home Assistant room. Which room or device did you mean?"
+                    else -> resolveArea(safeBaseUrl, accessToken, deviceId)
+                        ?: return "This device has no Home Assistant room assigned. Which room or device did you mean?"
+                }
+            }
+        }
         val matches = area.entities.filter(command.target::matches)
         if (matches.isEmpty()) {
-            return "I couldn't find a ${command.target.label} in ${area.name}. Which device did you mean?"
+            val location = if (area.name == WHOLE_HOME) "the home" else area.name
+            return "I couldn't find a ${command.target.label} in $location. Which device did you mean?"
         }
 
         val service = command.service ?: return when (command.target) {
@@ -42,8 +54,85 @@ class AreaScopedSmartHomeCommand {
         return "Done."
     }
 
-    private fun resolveArea(baseUrl: String, token: String, deviceId: String): ResolvedArea? {
-        val template = """{% set device = ${JSONObject.quote(deviceId)} %}{% set area = area_id(device) %}{% set ns = namespace(entities=[]) %}{% for entity in area_entities(area) %}{% set ns.entities = ns.entities + [{"entity_id": entity, "name": state_attr(entity, "friendly_name") or entity, "device_class": state_attr(entity, "device_class") or "", "device_id": device_id(entity) or ""}] %}{% endfor %}{{ {"area_id": area, "area_name": area_name(device), "entities": ns.entities} | to_json }}"""
+    private fun answerIfSimpleLightCount(baseUrl: String, token: String, utterance: String): String? {
+        val match = LIGHT_COUNT_QUERY.matchEntire(utterance.trim().replace(Regex("[.!?]+$"), "").trim()) ?: return null
+        val desiredState = when (match.groupValues[1].lowercase()) {
+            "off", "turned off" -> "off"
+            else -> "on"
+        }
+        val snapshot = readLightSnapshot(requireSafeHomeAssistantUrl(baseUrl).trimEnd('/'), token)
+        val areaName = snapshot.areas
+            .filter { normalize(utterance).contains(normalize(it.name)) }
+            .maxByOrNull { it.name.length }
+            ?.name
+        val lights = snapshot.lights.filter { areaName == null || it.areaName.equals(areaName, ignoreCase = true) }
+        val count = lights.count { it.state == desiredState }
+        val location = areaName?.let { " in $it" } ?: " in the home"
+        return if (count == 1) "One light is $desiredState$location." else "$count lights are $desiredState$location."
+    }
+
+    private fun readLightSnapshot(baseUrl: String, token: String): LightSnapshot {
+        val template = """{% set ns = namespace(areas=[], lights=[]) %}{% for area in areas() %}{% set ns.areas = ns.areas + [{"id": area, "name": area_name(area)}] %}{% endfor %}{% for light in states.light %}{% set ns.lights = ns.lights + [{"entity_id": light.entity_id, "state": light.state, "area_name": area_name(light.entity_id) or ""}] %}{% endfor %}{{ {"areas": ns.areas, "lights": ns.lights} | to_json }}"""
+        val json = JSONObject(post(baseUrl, token, "/api/template", JSONObject().put("template", template)))
+        val areas = json.optJSONArray("areas") ?: JSONArray()
+        val lights = json.optJSONArray("lights") ?: JSONArray()
+        return LightSnapshot(
+            areas = (0 until areas.length()).mapNotNull { index ->
+                val row = areas.optJSONObject(index) ?: return@mapNotNull null
+                val id = row.nullableString("id") ?: return@mapNotNull null
+                AreaRef(id, row.nullableString("name") ?: id)
+            },
+            lights = (0 until lights.length()).mapNotNull { index ->
+                val row = lights.optJSONObject(index) ?: return@mapNotNull null
+                val entityId = row.nullableString("entity_id") ?: return@mapNotNull null
+                LightState(entityId, row.nullableString("state").orEmpty(), row.nullableString("area_name").orEmpty())
+            },
+        )
+    }
+
+    private fun findNamedArea(baseUrl: String, token: String, utterance: String): AreaRef? {
+        val template = """{% set ns = namespace(areas=[]) %}{% for area in areas() %}{% set ns.areas = ns.areas + [{"id": area, "name": area_name(area)}] %}{% endfor %}{{ ns.areas | to_json }}"""
+        val rows = JSONArray(post(baseUrl, token, "/api/template", JSONObject().put("template", template)))
+        val text = normalize(utterance)
+        return (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val id = row.nullableString("id") ?: return@mapNotNull null
+            val name = row.nullableString("name") ?: return@mapNotNull null
+            AreaRef(id, name).takeIf { normalize(name).isNotBlank() && text.contains(normalize(name)) }
+        }.maxByOrNull { it.name.length }
+    }
+
+    private fun resolveDomainEntities(baseUrl: String, token: String, target: TargetType): ResolvedArea {
+        val template = """{% set ns = namespace(entities=[]) %}{% for entity in states.${target.domain} %}{% set ns.entities = ns.entities + [{"entity_id": entity.entity_id, "name": state_attr(entity.entity_id, "friendly_name") or entity.entity_id, "device_class": state_attr(entity.entity_id, "device_class") or "", "device_id": device_id(entity.entity_id) or ""}] %}{% endfor %}{{ ns.entities | to_json }}"""
+        val rows = JSONArray(post(baseUrl, token, "/api/template", JSONObject().put("template", template)))
+        val entities = (0 until rows.length()).mapNotNull { index ->
+            val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            val entityId = row.nullableString("entity_id") ?: return@mapNotNull null
+            Entity(entityId, row.nullableString("name") ?: entityId, row.nullableString("device_class").orEmpty(), row.nullableString("device_id") ?: entityId)
+        }
+        return ResolvedArea(WHOLE_HOME, WHOLE_HOME, entities)
+    }
+
+    private fun isWholeHomeRequest(utterance: String): Boolean = WHOLE_HOME_PATTERN.containsMatchIn(utterance)
+
+    private fun mentionsUnresolvedLocation(utterance: String): Boolean =
+        LOCATION_PATTERN.containsMatchIn(utterance) && !isWholeHomeRequest(utterance)
+
+    private fun hasUnresolvedAreaPrefix(command: ParsedCommand): Boolean {
+        val subject = normalize(command.subject)
+        val targetPhrase = command.target.phrases.sortedByDescending { it.length }
+            .firstOrNull { subject == it || subject.endsWith(" $it") }
+            ?: return false
+        val prefix = subject.removeSuffix(targetPhrase).trim().split(' ')
+            .filterNot { it in setOf("the", "all", "every", "of") }
+            .joinToString(" ")
+        return prefix.isNotBlank()
+    }
+
+    private fun normalize(text: String): String = text.lowercase().replace(Regex("[^a-z0-9 ]"), " ").trim().replace(Regex("\\s+"), " ")
+
+    private fun resolveArea(baseUrl: String, token: String, areaLookup: String): ResolvedArea? {
+        val template = """{% set lookup = ${JSONObject.quote(areaLookup)} %}{% set area = area_id(lookup) %}{% set ns = namespace(entities=[]) %}{% for entity in area_entities(area) %}{% set ns.entities = ns.entities + [{"entity_id": entity, "name": state_attr(entity, "friendly_name") or entity, "device_class": state_attr(entity, "device_class") or "", "device_id": device_id(entity) or ""}] %}{% endfor %}{{ {"area_id": area, "area_name": area_name(lookup), "entities": ns.entities} | to_json }}"""
         val rendered = post(baseUrl, token, "/api/template", JSONObject().put("template", template))
         val json = runCatching { JSONObject(rendered) }.getOrNull() ?: return null
         val areaId = json.nullableString("area_id") ?: return null
@@ -105,7 +194,7 @@ class AreaScopedSmartHomeCommand {
             val noun = if (verbFirst) match.groupValues[2] else match.groupValues[1]
             val target = TargetType.fromPhrase(noun) ?: continue
             val service = target.toggleService(action)
-            return ParsedCommand(target, service)
+            return ParsedCommand(target, service, noun)
         }
 
         val special = Regex("^(?:(?:please|can you|could you|would you)\\s+)?(lock|unlock|open|close|start|stop|pause)\\s+(?:the\\s+)?(.+?)(?:\\s+please)?$", RegexOption.IGNORE_CASE)
@@ -135,7 +224,7 @@ class AreaScopedSmartHomeCommand {
             "pause" -> if (target == TargetType.VACUUM) "pause" else return null
             else -> return null
         }
-        return ParsedCommand(target, service)
+        return ParsedCommand(target, service, noun)
     }
 
     private fun clarifyUnsupportedTypedCommand(utterance: String): String? {
@@ -150,10 +239,13 @@ class AreaScopedSmartHomeCommand {
     }
 
     private data class ResolvedArea(val id: String, val name: String, val entities: List<Entity>)
+    private data class AreaRef(val id: String, val name: String)
+    private data class LightState(val entityId: String, val state: String, val areaName: String)
+    private data class LightSnapshot(val areas: List<AreaRef>, val lights: List<LightState>)
     private data class Entity(val entityId: String, val name: String, val deviceClass: String, val deviceId: String) {
         val domain: String get() = entityId.substringBefore('.')
     }
-    private data class ParsedCommand(val target: TargetType, val service: String?)
+    private data class ParsedCommand(val target: TargetType, val service: String?, val subject: String)
 
     private enum class TargetType(
         val label: String,
@@ -215,6 +307,10 @@ class AreaScopedSmartHomeCommand {
     }
 
     companion object {
+        private const val WHOLE_HOME = "Entire home"
+        private val LIGHT_COUNT_QUERY = Regex("(?i)^(?:how many|count)(?: of)?(?: the)? lights? (?:are )?(on|off|turned on|turned off)(?: in (?:the )?(.+))?$")
+        private val WHOLE_HOME_PATTERN = Regex("(?i)\\b(?:whole (?:house|home)|entire (?:house|home)|everywhere|all (?:of )?(?:the )?(?:lights?|rooms|house|home)|in the whole (?:house|home)|throughout the house|(?:house|home)wide|(?:the )?(?:house|home) lights?)\\b")
+        private val LOCATION_PATTERN = Regex("(?i)\\b(?:in|to)\\s+(?:the\\s+)?[a-z0-9 -]+$")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }
