@@ -357,6 +357,9 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
             } finally {
                 runCatching { if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop() }
             } ?: break
+            // Keep the promised follow-up window available after STT finishes. Recognition latency
+            // must not consume the user's chance to continue the conversation.
+            deadline = SystemClock.elapsedRealtime() + FOLLOW_UP_WINDOW_MS
 
             val transcriptRun = client.openTranscription(
                 baseUrl, token, conversationId, deviceId,
@@ -480,7 +483,9 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
         val questionOrRequest = Regex("^(?:and |also |what |what's |what is |who |where |when |why |how |how's |how is |how many |is |are |do |does |did |can |could |would |will |should |which |any |tell me |give me |check |find |list |count )").containsMatchIn(text)
         val homeTopic = Regex("\\b(light|lights|lamp|lamps|fan|fans|switch|switches|outlet|plug|tv|television|lock|door|garage|blind|curtain|cover|thermostat|climate|vacuum|music|speaker|weather|forecast|temperature|degrees|time|date|sunrise|sunset|home|house|room|upstairs|downstairs)\\b").containsMatchIn(text)
         if (questionOrRequest && contextMatch) return "context-linked-question"
-        if (questionOrRequest && homeTopic) return "home-question"
+        // During an active exchange a complete question is a natural follow-up even when it is
+        // informational (for example, a sports question) and shares no words with the prior turn.
+        if (questionOrRequest) return if (homeTopic) "home-question" else "direct-question"
         return null
     }
 
