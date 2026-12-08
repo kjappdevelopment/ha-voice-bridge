@@ -135,7 +135,8 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                     Thread.sleep(2500)
                     continue
                 }
-                val (baseUrl, token) = connectionResult.getOrThrow()
+                val (baseUrl, initialToken) = connectionResult.getOrThrow()
+                var token = initialToken
                 val hassDeviceId = runCatching {
                     MobileAppRegistration(applicationContext).ensureRegistered(
                         baseUrl,
@@ -153,7 +154,7 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                         Log.i(TAG, "Local wake word detected; showing assistant indicator and opening Assist STT")
                         showIndicator(BridgeVoiceInteractionSession.STATE_LISTENING)
                         val client = AssistAudioClient(applicationContext)
-                        val transcriptRun = client.openTranscription(
+                        var transcriptRun = client.openTranscription(
                             baseUrl,
                             token,
                             conversationId = null,
@@ -163,10 +164,30 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                         )
                         try {
                             preRoll.forEach(transcriptRun::sendAudio)
-                            captureCommand(recorder, transcriptRun)
+                            val commandAudio = captureCommand(recorder, transcriptRun)
                             transcriptRun.finishAudio()
                             runCatching { recorder.stop() }
-                            transcriptRun.awaitCompletion()
+                            try {
+                                transcriptRun.awaitCompletion()
+                            } catch (authError: Exception) {
+                                if (!transcriptRun.wasAuthenticationRejected()) throw authError
+                                transcriptRun.close()
+                                Log.i(TAG, "Refreshing rejected Home Assistant access token and retrying captured speech")
+                                token = runBlocking { HomeAssistantOAuth(applicationContext).validAccessToken(baseUrl) }
+                                transcriptRun = client.openTranscription(
+                                    baseUrl,
+                                    token,
+                                    conversationId = null,
+                                    deviceId = hassDeviceId,
+                                    onStatus = ::onAssistStatus,
+                                    wakeWordPhrase = WAKE_WORD_PHRASE,
+                                )
+                                transcriptRun.awaitRunStart()
+                                preRoll.forEach(transcriptRun::sendAudio)
+                                commandAudio.forEach(transcriptRun::sendAudio)
+                                transcriptRun.finishAudio()
+                                transcriptRun.awaitCompletion()
+                            }
                             val transcript = AssistCommandScope.stripWakeWord(transcriptRun.transcript())
                             val conversationId = transcriptRun.conversationId()
                             Log.i(TAG, "Initial STT completed; transcriptChars=${transcript.length}, conversation=${conversationId != null}")
@@ -221,20 +242,25 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
     }
 
     /** Wait for command speech after the wake phrase, then end after 420 ms of silence. */
-    private fun captureCommand(recorder: AudioRecord, stream: AssistAudioClient.StreamingRun) {
+    private fun captureCommand(recorder: AudioRecord, stream: AssistAudioClient.StreamingRun): List<ShortArray> {
         val chunk = ShortArray(CHUNK_SAMPLES)
+        val captured = ArrayList<ShortArray>()
         var speechDetected = false
         var quietMs = 0
         var elapsedMs = 0
+        var maxPeak = 0
         while (running.get() && elapsedMs < 12_000) {
             val count = recorder.read(chunk, 0, chunk.size)
             if (count < 0) error("AudioRecord read failed ($count)")
             if (count == 0) continue
             var peak = 0
             for (i in 0 until count) peak = maxOf(peak, kotlin.math.abs(chunk[i].toInt()))
+            maxPeak = maxOf(maxPeak, peak)
             if (peak > SPEECH_PEAK_THRESHOLD) { speechDetected = true; quietMs = 0 }
             else if (speechDetected) quietMs += count * 1000 / SAMPLE_RATE
-            stream.sendAudio(chunk.copyOf(count))
+            val frame = chunk.copyOf(count)
+            captured += frame
+            stream.sendAudio(frame)
             val duration = count * 1000 / SAMPLE_RATE
             elapsedMs += duration
             if (speechDetected && quietMs >= END_SILENCE_MS) break
@@ -243,7 +269,8 @@ class BridgeVoiceInteractionService : VoiceInteractionService() {
                 break
             }
         }
-        Log.i(TAG, "Command capture ended after ${elapsedMs} ms; commandSpeechDetected=$speechDetected")
+        Log.i(TAG, "Command capture ended after ${elapsedMs} ms; commandSpeechDetected=$speechDetected maxPeak=$maxPeak")
+        return captured
     }
 
     private fun showIndicator(state: String) {

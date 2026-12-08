@@ -181,6 +181,7 @@ class AssistAudioClient(private val context: Context) {
         @Volatile private var handlerId = -1
         @Volatile private var sttStarted = false
         @Volatile private var audioEnded = false
+        @Volatile private var authenticationRejected = false
         @Volatile private var errorMessage: String? = null
         @Volatile private var transcriptionText = ""
         @Volatile private var responseText = ""
@@ -205,6 +206,7 @@ class AssistAudioClient(private val context: Context) {
                         webSocket.send(command.toString())
                     }
                     "auth_invalid" -> {
+                        authenticationRejected = true
                         CredentialStore(context).invalidateAccessToken()
                         fail("Home Assistant rejected this sign-in; the access token will refresh before retry")
                     }
@@ -308,6 +310,7 @@ class AssistAudioClient(private val context: Context) {
 
         fun transcript(): String = transcriptionText
         fun conversationId(): String? = conversationId
+        fun wasAuthenticationRejected(): Boolean = authenticationRejected
 
         private fun sendSamplesLocked(samples: ShortArray) {
             val handler = handlerId
